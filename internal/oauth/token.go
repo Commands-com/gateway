@@ -33,7 +33,7 @@ func (h *Handler) Token(c fiber.Ctx) error {
 // unavailable and returns unsupported_grant_type, preserving production
 // security semantics.
 func (h *Handler) exchangeClientCredentials(c fiber.Ctx) error {
-	if h.cfg.AuthMode != config.AuthModeDemo {
+	if h.cfg.AuthMode != config.AuthModeDemo || h.cfg.DemoAuthDisabled {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "unsupported_grant_type"})
 	}
 	// Demo mode: any public client_id is accepted. This mirrors the "demo is
@@ -43,7 +43,10 @@ func (h *Handler) exchangeClientCredentials(c fiber.Ctx) error {
 	if clientID == "" {
 		clientID = h.cfg.OAuthDefaultClientID
 	}
-	scope := strings.TrimSpace(c.FormValue("scope"))
+	scope, err := normalizeScope(c.FormValue("scope"))
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_scope", "error_description": err.Error()})
+	}
 	scopes := strings.Fields(scope)
 	// Subject is synthesised from the client id so every route created via
 	// this grant maps to a single "demo owner" in memory, which is what
@@ -87,18 +90,17 @@ func (h *Handler) RevokeToken(c fiber.Ctx) error {
 
 	// Validate client ownership before revoking.
 	clientID := h.resolveClientID(c)
-	rec, ok, err := h.store.getRefreshToken(token)
+	rec, ok, err := h.store.getRefreshFamily(token)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "server_error"})
 	}
 	if ok {
-		// Enforce client binding. Legacy tokens with an empty stored
-		// ClientID predate client binding and are allowed through for
-		// any client during a deprecation window.
-		if rec.ClientID != "" && clientID != rec.ClientID {
+		if clientID != rec.ClientID {
 			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "invalid_client"})
 		}
-		h.store.deleteRefreshToken(token)
+		if err := h.store.revokeRefreshFamily(rec.FamilyID); err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "server_error"})
+		}
 	}
 	// Per RFC 7009 §2.2, always return 200 even if the token was not found.
 	return c.SendStatus(fiber.StatusOK)
@@ -183,88 +185,34 @@ func (h *Handler) exchangeRefreshToken(c fiber.Ctx) error {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "refresh_token is required"})
 	}
 
-	// Step 1: Non-destructive peek to validate client binding BEFORE
-	// consuming the token. This prevents a request with the wrong
-	// client_id from destroying a valid token.
-	clientID := h.resolveClientID(c)
-	tokenHash := hashRefreshToken(raw)
-	rec, ok, err := h.store.getRefreshToken(raw)
+	// Resolve the client before making a destructive change. A consumed token
+	// still identifies the family, but only the atomic rotation can authorize it.
+	rec, ok, err := h.store.getRefreshFamily(raw)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "server_error"})
 	}
 	if !ok {
-		// Token not found — it may have been consumed by a legitimate
-		// rotation. Check consumed-token tombstones for the family ID
-		// so we can revoke the entire family if this is a replay attack.
-		if tombFamilyID, found, _ := h.store.getConsumedTokenFamily(tokenHash); found && tombFamilyID != "" {
-			h.store.deleteRefreshTokensByFamily(tombFamilyID)
-		}
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_grant"})
 	}
-	// Enforce client binding. Legacy tokens with an empty stored ClientID
-	// predate client binding and are allowed through for any client during
-	// a deprecation window to avoid breaking existing sessions on rollout.
-	if rec.ClientID != "" && clientID != rec.ClientID {
+	if rec.ClientID != h.resolveClientID(c) {
 		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "invalid_client"})
 	}
-
-	// Step 2: Prepare and persist the replacement refresh token BEFORE
-	// consuming the old one. This ensures that if replacement persistence
-	// fails, the old token remains valid and the session is not stranded.
 	newRefreshToken, err := httputil.RandomToken(40)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "server_error"})
 	}
-	// Bind the new token to the same client. For legacy tokens (empty
-	// ClientID) we bind to the current client going forward.
-	boundClientID := rec.ClientID
-	if boundClientID == "" {
-		boundClientID = clientID
-	}
-	// Propagate the family ID from the old token to the new one.
-	// Legacy tokens without a family ID get a new family assigned.
-	familyID := rec.FamilyID
-	if familyID == "" {
-		familyID = "fam_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	}
-	if err := h.store.putRefreshToken(newRefreshToken, refreshTokenRecord{
-		ClientID:    boundClientID,
-		Subject:     rec.Subject,
-		Email:       rec.Email,
-		DisplayName: rec.DisplayName,
-		Scope:       rec.Scope,
-		FamilyID:    familyID,
-	}, h.cfg.RefreshTokenTTL); err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "server_error", "error_description": "failed to persist refresh token"})
-	}
-
-	// Step 3: Atomically consume the old token and write a consumed-token
-	// tombstone in the same operation. The tombstone maps the token hash
-	// to its family ID so that post-consumption replay can still trigger
-	// family revocation. If another request already consumed the token
-	// between our peek and now, this returns false and we roll back.
-	rec, ok, err = h.store.consumeRefreshToken(raw, familyID, h.cfg.RefreshTokenTTL)
-	if err != nil {
-		h.store.deleteRefreshToken(newRefreshToken)
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "server_error"})
-	}
-	if !ok {
-		// Replay detected: a consumed token was reused. Roll back the
-		// replacement token and revoke the entire token family to lock
-		// out a potential attacker per OAuth 2.0 Security BCP.
-		h.store.deleteRefreshToken(newRefreshToken)
-		if familyID != "" {
-			h.store.deleteRefreshTokensByFamily(familyID)
-		}
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_grant"})
-	}
-
-	scopes := strings.Fields(strings.TrimSpace(rec.Scope))
+	// Prepare the entire response before consuming the client's only credential.
+	scopes := strings.Fields(rec.Scope)
 	accessToken, expiresIn, err := h.jwt.IssueAccessToken(rec.Subject, rec.Email, rec.DisplayName, scopes, string(h.cfg.AuthMode), h.cfg.AccessTokenTTL)
 	if err != nil {
-		// Access token issuance failed but old token is consumed and new
-		// token is stored. The client can retry with the new refresh token.
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "server_error"})
+	}
+	rotated, err := h.store.rotateRefreshToken(raw, newRefreshToken, rec, h.cfg.RefreshTokenTTL)
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "server_error"})
+	}
+	if !rotated {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_grant"})
 	}
 
 	return c.JSON(fiber.Map{

@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/redis/go-redis/v9"
 
 	"oss-commands-gateway/internal/config"
 	"oss-commands-gateway/internal/idtoken"
@@ -15,7 +16,7 @@ type Handler struct {
 	cfg      *config.Config
 	jwt      *jwt.Manager
 	idVerify idtoken.Verifier
-	store    *memoryStore
+	store    OAuthStore
 }
 
 type authorizeRequest struct {
@@ -29,6 +30,7 @@ type authorizeRequest struct {
 	ResponseMode        string
 }
 
+// NewHandler creates an OAuth handler with an in-memory store (single-node).
 func NewHandler(cfg *config.Config, jm *jwt.Manager, verifier idtoken.Verifier) *Handler {
 	return &Handler{
 		cfg:      cfg,
@@ -36,6 +38,26 @@ func NewHandler(cfg *config.Config, jm *jwt.Manager, verifier idtoken.Verifier) 
 		idVerify: verifier,
 		store:    newMemoryStore(),
 	}
+}
+
+// NewHandlerWithRedis creates an OAuth handler backed by Redis so that
+// authorization codes and refresh tokens are shared across gateway instances.
+func NewHandlerWithRedis(cfg *config.Config, jm *jwt.Manager, verifier idtoken.Verifier, redisClient *redis.Client) *Handler {
+	return &Handler{
+		cfg:      cfg,
+		jwt:      jm,
+		idVerify: verifier,
+		store:    newRedisStore(redisClient, jwt.AuthDomain(cfg)),
+	}
+}
+
+// supportedGrantTypes keeps registration and discovery consistent with the token endpoint.
+func (h *Handler) supportedGrantTypes() []string {
+	grants := []string{"authorization_code", "refresh_token"}
+	if h.cfg.AuthMode == config.AuthModeDemo && !h.cfg.DemoAuthDisabled {
+		grants = append(grants, "client_credentials")
+	}
+	return grants
 }
 
 func (h *Handler) Register(c fiber.Ctx) error {
@@ -54,7 +76,7 @@ func (h *Handler) Register(c fiber.Ctx) error {
 		"client_id":                  h.cfg.OAuthDefaultClientID,
 		"token_endpoint_auth_method": "none",
 		"redirect_uris":              redirectURIs,
-		"grant_types":                []string{"authorization_code", "refresh_token"},
+		"grant_types":                h.supportedGrantTypes(),
 		"response_types":             []string{"code"},
 		"client_name":                h.cfg.OAuthClientName,
 	})
@@ -62,17 +84,13 @@ func (h *Handler) Register(c fiber.Ctx) error {
 
 func (h *Handler) WellKnown(c fiber.Ctx) error {
 	issuer := strings.TrimRight(h.cfg.PublicBaseURL, "/")
-	grantTypes := []string{"authorization_code", "refresh_token"}
-	if h.cfg.AuthMode == config.AuthModeDemo {
-		grantTypes = append(grantTypes, "client_credentials")
-	}
 	return c.JSON(fiber.Map{
 		"issuer":                                issuer,
 		"authorization_endpoint":                issuer + "/oauth/authorize",
 		"token_endpoint":                        issuer + "/oauth/token",
 		"jwks_uri":                              issuer + "/.well-known/jwks.json",
 		"response_types_supported":              []string{"code"},
-		"grant_types_supported":                 grantTypes,
+		"grant_types_supported":                 h.supportedGrantTypes(),
 		"token_endpoint_auth_methods_supported": []string{"none"},
 		"code_challenge_methods_supported":      []string{"S256"},
 		"scopes_supported":                      []string{"profile", "email"},

@@ -7,6 +7,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 
 	"oss-commands-gateway/internal/httputil"
+	"oss-commands-gateway/internal/idtoken"
 	"oss-commands-gateway/internal/jwt"
 )
 
@@ -39,57 +40,95 @@ func (p *Principal) HasScope(scope string) bool {
 	return slices.Contains(p.Scopes, scope)
 }
 
-func RequireUser(jm *jwt.Manager) fiber.Handler {
+func RequireUser(jm *jwt.Manager, verifiers ...idtoken.Verifier) fiber.Handler {
 	return func(c fiber.Ctx) error {
 		token := httputil.BearerToken(c.Get("Authorization"))
 		if token == "" {
 			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "missing bearer token"})
 		}
+
+		// Try gateway JWT first.
 		claims, err := jm.ParseAccessToken(token)
-		if err != nil {
-			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "invalid access token"})
+		if err == nil {
+			subject := strings.TrimSpace(claims.Subject)
+			if subject != "" {
+				principal := &Principal{
+					UID:         subject,
+					Email:       strings.TrimSpace(claims.Email),
+					DisplayName: strings.TrimSpace(claims.Name),
+					Scopes:      normalizeScopes(strings.Fields(strings.TrimSpace(claims.Scope))),
+				}
+				c.Locals(principalCtxKey, principal)
+				c.Locals("claims", claims)
+				return c.Next()
+			}
 		}
-		subject := strings.TrimSpace(claims.Subject)
-		if subject == "" {
-			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "invalid access token"})
+
+		// Fallback: try identity token verifier (Firebase / OIDC).
+		for _, v := range verifiers {
+			if v == nil {
+				continue
+			}
+			identity, err := v.Verify(c.Context(), token)
+			if err == nil && strings.TrimSpace(identity.UID) != "" {
+				principal := &Principal{
+					UID:         strings.TrimSpace(identity.UID),
+					Email:       strings.TrimSpace(identity.Email),
+					DisplayName: strings.TrimSpace(identity.DisplayName),
+				}
+				c.Locals(principalCtxKey, principal)
+				return c.Next()
+			}
 		}
-		principal := &Principal{
-			UID:         subject,
-			Email:       strings.TrimSpace(claims.Email),
-			DisplayName: strings.TrimSpace(claims.Name),
-			Scopes:      normalizeScopes(strings.Fields(strings.TrimSpace(claims.Scope))),
-		}
-		c.Locals(principalCtxKey, principal)
-		c.Locals("claims", claims)
-		return c.Next()
+
+		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "invalid access token"})
 	}
 }
 
 // OptionalUser parses the JWT if present but does not reject unauthenticated
 // requests. Downstream handlers can check auth.PrincipalFromContext to decide
 // whether to return detailed or minimal responses.
-func OptionalUser(jm *jwt.Manager) fiber.Handler {
+func OptionalUser(jm *jwt.Manager, verifiers ...idtoken.Verifier) fiber.Handler {
 	return func(c fiber.Ctx) error {
 		token := httputil.BearerToken(c.Get("Authorization"))
 		if token == "" {
 			return c.Next()
 		}
+
+		// Try gateway JWT first.
 		claims, err := jm.ParseAccessToken(token)
-		if err != nil {
-			return c.Next()
+		if err == nil {
+			subject := strings.TrimSpace(claims.Subject)
+			if subject != "" {
+				principal := &Principal{
+					UID:         subject,
+					Email:       strings.TrimSpace(claims.Email),
+					DisplayName: strings.TrimSpace(claims.Name),
+					Scopes:      normalizeScopes(strings.Fields(strings.TrimSpace(claims.Scope))),
+				}
+				c.Locals(principalCtxKey, principal)
+				c.Locals("claims", claims)
+				return c.Next()
+			}
 		}
-		subject := strings.TrimSpace(claims.Subject)
-		if subject == "" {
-			return c.Next()
+
+		// Fallback: try identity token verifier (Firebase / OIDC).
+		for _, v := range verifiers {
+			if v == nil {
+				continue
+			}
+			identity, err := v.Verify(c.Context(), token)
+			if err == nil && strings.TrimSpace(identity.UID) != "" {
+				principal := &Principal{
+					UID:         strings.TrimSpace(identity.UID),
+					Email:       strings.TrimSpace(identity.Email),
+					DisplayName: strings.TrimSpace(identity.DisplayName),
+				}
+				c.Locals(principalCtxKey, principal)
+				return c.Next()
+			}
 		}
-		principal := &Principal{
-			UID:         subject,
-			Email:       strings.TrimSpace(claims.Email),
-			DisplayName: strings.TrimSpace(claims.Name),
-			Scopes:      normalizeScopes(strings.Fields(strings.TrimSpace(claims.Scope))),
-		}
-		c.Locals(principalCtxKey, principal)
-		c.Locals("claims", claims)
+
 		return c.Next()
 	}
 }

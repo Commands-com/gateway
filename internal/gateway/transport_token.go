@@ -40,7 +40,17 @@ func canonicalEncode(fields ...string) []byte {
 // IssueToken creates an HMAC-signed transport token binding a device+connection
 // pair with an expiration time.
 func (t *TransportTokenIssuer) IssueToken(deviceID, connectionID string, ttl time.Duration) string {
-	expiresAt := time.Now().Add(ttl).UTC().Format(time.RFC3339)
+	return t.IssueTokenAt(deviceID, connectionID, ttl, time.Now())
+}
+
+// IssueTokenAt is the deterministic-time variant used by the connection
+// scheduler. Keeping issuance and the in-memory renew/expiry deadlines on one
+// clock prevents a delayed transport.renew write from being scheduled against
+// a different instant than the token it actually carries.
+func (t *TransportTokenIssuer) IssueTokenAt(deviceID, connectionID string, ttl time.Duration, issuedAt time.Time) string {
+	// Nanosecond precision also guarantees that a renewal issued within the same
+	// wall-clock second as transport.init is a distinct opaque token.
+	expiresAt := issuedAt.Add(ttl).UTC().Format(time.RFC3339Nano)
 	payload := canonicalEncode(deviceID, connectionID, expiresAt)
 	payloadB64 := base64.RawURLEncoding.EncodeToString(payload)
 
@@ -54,6 +64,14 @@ func (t *TransportTokenIssuer) IssueToken(deviceID, connectionID string, ttl tim
 
 // VerifyToken decodes, verifies HMAC, checks device/connection binding, and expiry.
 func (t *TransportTokenIssuer) VerifyToken(tokenB64 string, expectedDeviceID, expectedConnID string) error {
+	return t.VerifyTokenAt(tokenB64, expectedDeviceID, expectedConnID, time.Now())
+}
+
+// VerifyTokenAt authenticates a frame against the instant the gateway received
+// it. Agent frames serialize behind sendMu; using processing time would reject
+// a frame that arrived before expiry merely because earlier bounded writes kept
+// it queued until after expiry.
+func (t *TransportTokenIssuer) VerifyTokenAt(tokenB64 string, expectedDeviceID, expectedConnID string, receivedAt time.Time) error {
 	parts := strings.SplitN(tokenB64, ".", 2)
 	if len(parts) != 2 {
 		return fmt.Errorf("malformed_token")
@@ -91,7 +109,7 @@ func (t *TransportTokenIssuer) VerifyToken(tokenB64 string, expectedDeviceID, ex
 	if err != nil {
 		return fmt.Errorf("invalid_expiry")
 	}
-	if time.Now().After(expiresAt) {
+	if receivedAt.After(expiresAt) {
 		return fmt.Errorf("token_expired")
 	}
 	return nil

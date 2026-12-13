@@ -44,10 +44,11 @@ label { display: block; margin-bottom: 12px; font-size: 13px; color: var(--text2
 label input, label textarea { margin-top: 4px; }
 
 /* Layout */
-#login-screen { display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 20px; }
+#login-screen { display: flex; align-items: flex-start; justify-content: center; min-height: 100vh; padding: calc(15vh) 20px 20px; }
 .login-card { background: var(--surface); padding: 40px; border-radius: 12px; border: 1px solid var(--border); width: 100%; max-width: 400px; text-align: center; }
 .login-card h1 { font-size: 22px; margin-bottom: 6px; }
 .login-card p { color: var(--text2); font-size: 14px; margin-bottom: 24px; }
+.logo-icon { width: 32px; height: 32px; color: var(--text); vertical-align: middle; margin-bottom: 16px; }
 .login-card .error { color: var(--red); font-size: 13px; margin-top: 12px; }
 
 #app-screen { display: none; }
@@ -55,7 +56,8 @@ header {
   background: var(--surface); border-bottom: 1px solid var(--border);
   padding: 0 24px; height: 52px; display: flex; align-items: center; justify-content: space-between;
 }
-header h1 { font-size: 16px; font-weight: 600; }
+header h1 { font-size: 16px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+header .header-logo { width: 22px; height: 22px; color: var(--text); flex-shrink: 0; }
 header .user-info { display: flex; align-items: center; gap: 12px; font-size: 13px; color: var(--text2); }
 nav {
   background: var(--surface); border-bottom: 1px solid var(--border);
@@ -135,6 +137,7 @@ section.active { display: block; }
 }
 .msg { padding: 8px 12px; border-radius: var(--radius); max-width: 85%; word-break: break-word; }
 .msg.sent { background: var(--accent2); align-self: flex-end; }
+.msg.unconfirmed { background: var(--surface2); border: 1px solid var(--orange); align-self: flex-end; }
 .msg.received { background: var(--surface2); align-self: flex-start; }
 .msg.system { background: none; color: var(--text2); font-size: 12px; align-self: center; text-align: center; }
 .msg .ts { font-size: 10px; color: rgba(255,255,255,0.5); margin-top: 4px; }
@@ -191,7 +194,8 @@ code { font-family: var(--mono); font-size: 13px; background: var(--surface2); p
 <!-- Login Screen -->
 <div id="login-screen">
   <div class="login-card">
-    <h1>Commands Gateway</h1>
+    <svg class="logo-icon" viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg"><rect x="1" y="1" width="30" height="30" rx="4" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><polyline points="9 10 16 16 9 22" stroke="currentColor" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/><rect x="21" y="8" width="2" height="16" fill="currentColor"><animate attributeName="opacity" values="1;0;1" dur="1s" repeatCount="indefinite"/></rect></svg>
+    <h1>Commands.com Gateway Console</h1>
     <p>Sign in to access the console</p>
     <button id="login-btn" onclick="Auth.startLogin()">Sign In</button>
     <div class="error" id="login-error"></div>
@@ -201,7 +205,7 @@ code { font-family: var(--mono); font-size: 13px; background: var(--surface2); p
 <!-- App Screen -->
 <div id="app-screen">
   <header>
-    <h1>Commands Gateway Console</h1>
+    <h1><svg class="header-logo" viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg"><rect x="1" y="1" width="30" height="30" rx="4" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><polyline points="9 10 16 16 9 22" stroke="currentColor" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/><rect x="21" y="8" width="2" height="16" fill="currentColor"><animate attributeName="opacity" values="1;0;1" dur="1s" repeatCount="indefinite"/></rect></svg>Commands.com Gateway Console</h1>
     <div class="user-info">
       <span id="user-display"></span>
       <button class="secondary small" onclick="Auth.logout()">Sign Out</button>
@@ -239,8 +243,8 @@ code { font-family: var(--mono); font-size: 13px; background: var(--surface2); p
           <div class="chat-header" id="chat-header">Select a session</div>
           <div class="chat-messages" id="chat-messages"><div class="empty">Select or create a session to begin</div></div>
           <div class="chat-input" id="chat-input" style="display:none">
-            <textarea id="msg-input" placeholder="Type a message..." onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();Sessions.send()}"></textarea>
-            <button onclick="Sessions.send()">Send</button>
+            <textarea id="msg-input" oninput="Sessions.editDraft(this.value)" placeholder="Type a message..." onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();Sessions.send()}"></textarea>
+            <button id="msg-send" onclick="Sessions.send()">Send</button>
           </div>
         </div>
       </div>
@@ -259,6 +263,7 @@ code { font-family: var(--mono); font-size: 13px; background: var(--surface2); p
 <!-- Modal container -->
 <div id="modal-root"></div>
 
+<!-- COMMANDS_RELAY_V2 -->
 <script>
 'use strict';
 console.log('[console] build 2026-03-06b');
@@ -270,6 +275,7 @@ const OAUTH = BASE + '/oauth';
 const CONSOLE_URL = BASE + '/console';
 const STORAGE_KEY = 'gw_console_auth';
 const PKCE_KEY = 'gw_console_pkce';
+const PENDING_INVITE_KEY = 'gw_console_pending_invite';
 const DEEPLINK_KEY = 'gw_console_deeplink';
 
 // ========== Utilities ==========
@@ -279,7 +285,9 @@ function esc(s) { const d = document.createElement('div'); d.textContent = s; re
 function genId(prefix) { return prefix + '_' + crypto.randomUUID().replace(/-/g, ''); }
 
 function b64encode(buf) {
-  return btoa(String.fromCharCode(...new Uint8Array(buf)));
+  const bytes = new Uint8Array(buf); let binary = '';
+  for (let offset = 0; offset < bytes.length; offset += 32768) binary += String.fromCharCode(...bytes.subarray(offset, offset + 32768));
+  return btoa(binary);
 }
 function b64decode(s) {
   return Uint8Array.from(atob(s), c => c.charCodeAt(0));
@@ -365,8 +373,17 @@ DeepLink.capture();
 // ========== Auth (redirect-based OAuth + PKCE) ==========
 const Auth = {
   tokens: null,
+  generation: 0,
+  refreshAttempt: null,
 
   async init() {
+    // 0. If we have a share invite token in the hash, persist it before
+    //    it gets cleared by the OAuth callback or login redirect.
+    const inviteMatch = (location.hash || '').match(/^#\/share\/(.+)$/);
+    if (inviteMatch) {
+      sessionStorage.setItem(PENDING_INVITE_KEY, decodeURIComponent(inviteMatch[1]));
+    }
+
     // 1. Check for OAuth callback (?code=...)
     const params = new URLSearchParams(location.search);
     const code = params.get('code');
@@ -382,6 +399,7 @@ const Auth = {
       try {
         this.tokens = JSON.parse(saved);
         if (this.tokens.access_token) {
+          this.generation++;
           this.showApp();
           return;
         }
@@ -423,6 +441,8 @@ const Auth = {
       $('#login-error').textContent = 'Missing PKCE verifier. Please sign in again.';
       return false;
     }
+    const generation = ++this.generation;
+    this.refreshAttempt = null;
 
     try {
       const params = new URLSearchParams({
@@ -435,37 +455,60 @@ const Auth = {
         method: 'POST',
         body: params,
       });
+      if (generation !== this.generation) return false;
       if (!r.ok) {
         const err = await r.json().catch(() => ({}));
+        if (generation !== this.generation) return false;
         $('#login-error').textContent = err.error_description || err.error || 'Token exchange failed';
         return false;
       }
-      this.tokens = await r.json();
+      const tokens = await r.json();
+      if (generation !== this.generation) return false;
+      this.tokens = tokens;
       sessionStorage.setItem(STORAGE_KEY, JSON.stringify(this.tokens));
       return true;
     } catch (e) {
+      if (generation !== this.generation) return false;
       $('#login-error').textContent = 'Token exchange failed: ' + e.message;
       return false;
     }
   },
 
-  async refreshAccessToken() {
+  async refreshAccessToken(generation = this.generation) {
+    if (generation !== this.generation) return false;
+    if (this.refreshAttempt?.generation === generation) return this.refreshAttempt.promise;
     if (!this.tokens || !this.tokens.refresh_token) {
       this.logout();
       return false;
     }
-    try {
-      const params = new URLSearchParams({
-        grant_type: 'refresh_token',
-        refresh_token: this.tokens.refresh_token,
-      });
-      const r = await fetch(OAUTH + '/token', { method: 'POST', body: params });
-      if (!r.ok) { this.logout(); return false; }
-      const data = await r.json();
-      this.tokens.access_token = data.access_token;
-      sessionStorage.setItem(STORAGE_KEY, JSON.stringify(this.tokens));
-      return true;
-    } catch (e) { this.logout(); return false; }
+    const refreshToken = this.tokens.refresh_token;
+    const attempt = { generation, promise: null };
+    this.refreshAttempt = attempt;
+    attempt.promise = (async () => {
+      try {
+        const params = new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refreshToken });
+        const r = await fetch(OAUTH + '/token', { method: 'POST', body: params });
+        if (generation !== this.generation) return false;
+        if (!r.ok) { this.logout(); return false; }
+        const data = await r.json();
+        if (generation !== this.generation) return false;
+        if (!data || typeof data.access_token !== 'string' || !data.access_token.trim() ||
+            typeof data.refresh_token !== 'string' || !data.refresh_token.trim()) {
+          this.logout(); return false;
+        }
+        // Refresh tokens are single-use: persist the replacement together with
+        // its access token before releasing any requests waiting for refresh.
+        this.tokens = { ...this.tokens, ...data };
+        sessionStorage.setItem(STORAGE_KEY, JSON.stringify(this.tokens));
+        return true;
+      } catch (e) {
+        if (generation === this.generation) this.logout();
+        return false;
+      } finally {
+        if (this.refreshAttempt === attempt) this.refreshAttempt = null;
+      }
+    })();
+    return attempt.promise;
   },
 
   headers() {
@@ -473,11 +516,29 @@ const Auth = {
   },
 
   async apiFetch(url, opts = {}) {
-    opts.headers = { ...this.headers(), ...opts.headers };
+    const generation = this.generation;
+    const accessToken = this.tokens?.access_token;
+    const requireCurrentSession = () => {
+      if (generation !== this.generation) {
+        const error = new Error('Authentication changed while the request was pending');
+        error.name = 'AbortError';
+        throw error;
+      }
+    };
+    opts = { ...opts, headers: { ...this.headers(), ...opts.headers } };
     let r = await fetch(url, opts);
-    if (r.status === 401 && await this.refreshAccessToken()) {
-      opts.headers.Authorization = 'Bearer ' + this.tokens.access_token;
-      r = await fetch(url, opts);
+    requireCurrentSession();
+    if (r.status === 401) {
+      // A delayed 401 may belong to the old access token after another request
+      // already refreshed it. Retry with the new token without rotating again.
+      const refreshed = (this.tokens?.access_token && this.tokens.access_token !== accessToken) ||
+        await this.refreshAccessToken(generation);
+      requireCurrentSession();
+      if (refreshed) {
+        opts = { ...opts, headers: { ...opts.headers, Authorization: 'Bearer ' + this.tokens.access_token } };
+        r = await fetch(url, opts);
+        requireCurrentSession();
+      }
     }
     return r;
   },
@@ -496,6 +557,8 @@ const Auth = {
   },
 
   logout() {
+    this.generation++;
+    this.refreshAttempt = null;
     this.tokens = null;
     sessionStorage.removeItem(STORAGE_KEY);
     sessionStorage.removeItem(PKCE_KEY);
@@ -512,33 +575,84 @@ async function api(path, opts) {
 
 // ========== Dashboard ==========
 const Dashboard = {
-  async refresh() {
-    try {
-      const r = await api('/health');
-      const data = await r.json();
-      const stats = [
-        { label: 'Devices', value: data.devices ?? '-' },
-        { label: 'Agents Online', value: data.agents ?? '-' },
-        { label: 'Sessions', value: data.sessions ?? '-' },
-        { label: 'Routes', value: data.routes ?? '-' },
-        { label: 'Tunnels', value: data.tunnels ?? '-' },
-        { label: 'Inflight', value: data.inflight ?? '-' },
-        { label: 'Grants', value: data.grants ?? '-' },
-        { label: 'Event Backlogs', value: data.event_backlogs ?? '-' },
-      ];
-      $('#stats-grid').innerHTML = stats.map(s =>
-        `<div class="stat-card"><div class="label">${esc(s.label)}</div><div class="value">${esc(String(s.value))}</div></div>`
-      ).join('');
+  async health() {
+    const response = await api('/health');
+    if (!response.ok) throw new Error('Health request failed');
+    const data = await response.json();
+    if (!data.status) throw new Error('Health unavailable');
+    return data;
+  },
 
-      $('#config-info').innerHTML = `<div style="font-size:14px;display:grid;gap:6px">
-        <div><span style="color:var(--text2)">Status:</span> <span style="color:var(--green)">${esc(data.status || 'ok')}</span></div>
-        <div><span style="color:var(--text2)">State Backend:</span> <code>${esc(data.state_backend || '-')}</code></div>
-      </div>`;
-    } catch (e) {
-      $('#stats-grid').innerHTML = `<div class="empty">Failed to load stats</div>`;
+  async refresh() {
+    const generation = Auth.generation;
+    const accessToken = Auth.tokens?.access_token;
+    try {
+      let data = await this.health();
+      if (generation !== Auth.generation) return;
+      let usage = {};
+      if (data.tunnels == null) {
+        try {
+          const usageResponse = await api('/usage');
+          if (usageResponse.ok) usage = await usageResponse.json();
+        } catch { /* Keep the independently verified health status. */ }
+        if (generation !== Auth.generation) return;
+        // Optional authentication can produce a public health response for an
+        // expired token. The protected usage request may have refreshed it.
+        if (accessToken !== Auth.tokens?.access_token) data = await this.health();
+      }
+      if (generation !== Auth.generation) return;
+      const info = $('#config-info');
+      info.textContent = 'Status ' + data.status + (data.state_backend ? ' · State backend ' + data.state_backend : '');
+      // Only super-admins see gateway-wide metrics. Other accounts can see
+      // their own device and message totals via the authenticated usage API.
+      let stats = [
+        ['Devices', data.devices], ['Agents online', data.agents],
+        ['Sessions', data.sessions], ['Routes', data.routes],
+        ['Tunnels', data.tunnels], ['In flight', data.inflight],
+        ['Grants', data.grants], ['Event backlogs', data.event_backlogs],
+      ];
+      if (data.tunnels == null) {
+        stats = [['My devices', data.devices ?? usage.totalDevices], ['My online agents', usage.devicesActive],
+          ['My sessions', data.sessions], ['My routes', data.routes], ['My grants', data.grants],
+          ['Messages today', usage.messagesToday], ['Total messages', usage.totalMessages]];
+      }
+      if (generation !== Auth.generation) return;
+      $('#stats-grid').innerHTML = stats.filter(([, value]) => Number.isFinite(value)).map(([label, value]) =>
+        '<div class="stat-card"><div class="label">' + label + '</div><div class="value">' + value + '</div></div>'
+      ).join('') || '<div class="empty">Account statistics unavailable</div>';
+    } catch {
+      if (generation !== Auth.generation) return;
+      $('#config-info').textContent = 'Gateway status unavailable';
+      $('#stats-grid').innerHTML = '<div class="empty">Failed to load statistics</div>';
     }
   }
 };
+
+// A network read can contain many complete events. Bound individual lines and
+// the unfinished tail, not the sum of unrelated events sharing a chunk.
+class OversizedEvent extends Error {}
+async function* streamLines(body) {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  const maxLine = 2100000;
+  let tail = '';
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      const lines = (tail + decoder.decode(value, {stream: true})).split('\n');
+      tail = lines.pop();
+      for (const line of lines) {
+        if (line.length > maxLine) throw new OversizedEvent();
+        yield line.endsWith('\r') ? line.slice(0, -1) : line;
+      }
+      if (tail.length > maxLine) throw new OversizedEvent();
+    }
+  } finally {
+    try { await reader.cancel(); } catch { /* stream already closed */ }
+    reader.releaseLock();
+  }
+}
 
 // ========== Devices ==========
 const Devices = {
@@ -578,42 +692,41 @@ const Devices = {
 
   startSSE() {
     this.stopSSE();
-    this._sseActive = true;
-    this._runSSE();
+    this.stream = new AbortController();
+    this._runSSE(this.stream.signal);
   },
 
-  async _runSSE() {
+  async _runSSE(signal) {
     const statusEl = $('#devices-sse-status');
-    while (this._sseActive) {
+    while (!signal.aborted) {
       try {
         statusEl.textContent = 'Connecting...';
-        const r = await Auth.apiFetch(GW + '/devices/events');
-        if (!r.ok || !r.body) { statusEl.textContent = 'SSE error'; await sleep(5000); continue; }
+        const r = await Auth.apiFetch(GW + '/devices/events', {signal});
+        if (signal.aborted) return;
+        if (!r.ok || !r.body) {
+          statusEl.textContent = 'Device events unavailable';
+          statusEl.style.color = 'var(--orange)';
+          if ([401, 403, 404, 409].includes(r.status)) return;
+          await sleep(5000); continue;
+        }
         statusEl.textContent = 'Live';
         statusEl.style.color = 'var(--green)';
-        const reader = r.body.getReader();
-        const decoder = new TextDecoder();
-        let buf = '';
-        while (this._sseActive) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buf += decoder.decode(value, { stream: true });
-          const lines = buf.split('\n');
-          buf = lines.pop();
-          for (const line of lines) {
-            if (line.startsWith('data: ')) {
-              try {
-                const evt = JSON.parse(line.slice(6));
-                this._handleDeviceEvent(evt);
-              } catch (e) { }
-            }
+        for await (const line of streamLines(r.body)) {
+          if (signal.aborted) return;
+          if (line.startsWith('data: ')) {
+            try { this._handleDeviceEvent(JSON.parse(line.slice(6))); } catch { /* malformed event */ }
           }
         }
-      } catch (e) {
-        statusEl.textContent = 'Disconnected';
+      } catch (error) {
+        if (signal.aborted) return;
         statusEl.style.color = 'var(--orange)';
+        if (error instanceof OversizedEvent) {
+          statusEl.textContent = 'Device event exceeds size limit';
+          return;
+        }
+        statusEl.textContent = 'Disconnected';
       }
-      if (this._sseActive) await sleep(3000);
+      if (!signal.aborted) await sleep(3000);
     }
   },
 
@@ -630,7 +743,8 @@ const Devices = {
   },
 
   stopSSE() {
-    this._sseActive = false;
+    this.stream?.abort();
+    this.stream = null;
   },
 
   async showDetail(deviceId) {
@@ -671,33 +785,8 @@ const Devices = {
 
 // ========== E2E Crypto ==========
 const E2E = {
-  async generateKeyPair() {
-    const kp = await crypto.subtle.generateKey({ name: 'X25519' }, true, ['deriveBits']);
-    const raw = await crypto.subtle.exportKey('raw', kp.publicKey);
-    return { keyPair: kp, publicKeyB64: b64encode(new Uint8Array(raw)) };
-  },
-
-  async buildTranscriptHash(sessionId, handshakeId, clientEphemeralPubB64, clientSessionNonce, agentEphemeralPubB64) {
-    const transcript = `${sessionId}|${handshakeId}|${clientEphemeralPubB64}|${clientSessionNonce}|${agentEphemeralPubB64}`;
-    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(transcript));
-    return b64encode(new Uint8Array(hash));
-  },
-
-  async deriveSessionKeys(privateKey, agentEphemeralPubB64, transcriptHashB64) {
-    const peerRaw = b64decode(agentEphemeralPubB64);
-    const peerKey = await crypto.subtle.importKey('raw', peerRaw, { name: 'X25519' }, false, []);
-    const sharedSecret = await crypto.subtle.deriveBits({ name: 'X25519', public: peerKey }, privateKey, 256);
-    const hkdfKey = await crypto.subtle.importKey('raw', sharedSecret, 'HKDF', false, ['deriveBits']);
-    const keyMaterial = await crypto.subtle.deriveBits({
-      name: 'HKDF', hash: 'SHA-256',
-      salt: b64decode(transcriptHashB64),
-      info: new TextEncoder().encode('commands.com/gateway/v1/e2ee'),
-    }, hkdfKey, 768);
-    const bytes = new Uint8Array(keyMaterial);
-    return { clientToAgent: bytes.slice(0, 32), agentToClient: bytes.slice(32, 64), control: bytes.slice(64, 96) };
-  },
-
   deterministicNonce(direction, seq) {
+    if (!Number.isSafeInteger(seq) || seq < 1 || seq >= Number.MAX_SAFE_INTEGER || !['client_to_agent', 'agent_to_client'].includes(direction)) throw new Error('Invalid encrypted sequence');
     const nonce = new Uint8Array(12);
     const prefix = direction === 'client_to_agent' ? [0x63, 0x32, 0x61, 0x00] : [0x61, 0x32, 0x63, 0x00];
     nonce.set(prefix, 0);
@@ -727,8 +816,10 @@ const E2E = {
   },
 
   async decrypt(keyBytes, direction, seq, nonceBase64, ciphertextBase64, tagBase64, aadBase64) {
+    if (typeof ciphertextBase64 !== 'string' || ciphertextBase64.length > 2100000 || nonceBase64 !== b64encode(this.deterministicNonce(direction, seq))) throw new Error('Invalid encrypted frame');
     const ciphertext = b64decode(ciphertextBase64);
     const tag = b64decode(tagBase64);
+    if (tag.length !== 16) throw new Error('Invalid authentication tag');
     const nonce = b64decode(nonceBase64);
     const combined = new Uint8Array(ciphertext.length + tag.length);
     combined.set(ciphertext, 0);
@@ -771,238 +862,331 @@ const Sessions = {
     return false;
   },
 
+  clientInstanceId() {
+    // Keep this tab's identity across reloads so admission at the session limit
+    // can reclaim its own stale sessions without displacing another client.
+    const key = 'gw_console_instance';
+    const saved = sessionStorage.getItem(key);
+    if (saved && /^console_[a-f0-9]{32}$/.test(saved)) return saved;
+    const id = genId('console');
+    sessionStorage.setItem(key, id);
+    return id;
+  },
+
+  live(sess) { return this.sessions[sess.sessionId] === sess && !sess.closed; },
+  dispose(sess) {
+    sess.closed = true; sess.abort?.abort();
+    if (sess.outgoing?.type === 'sending') sess.outgoing.type = 'unconfirmed';
+    sess.crypto?.ephemeral?.dispose();
+    for (const key of Object.values(sess.crypto?.sessionKeys || {})) key.fill(0);
+    if (sess.crypto) sess.crypto.sessionKeys = null;
+  },
+  fail(sess, error) {
+    this.dispose(sess); sess.state.status = 'error';
+    sess.messages.push({ type: 'system', text: error.message || 'Encrypted connection failed' });
+    this.renderChat(); this.renderList();
+  },
+
   async createFor(deviceId) {
     switchTab('sessions');
-    const sessionId = genId('sess');
-    const handshakeId = genId('hs');
-    const nonce = b64encode(crypto.getRandomValues(new Uint8Array(24)));
-
-    let ephemeralPublicKey = '';
-    let cryptoState = null;
+    const sessionId = genId('sess'), handshakeId = genId('hs'), conversationId = genId('conv');
+    const sess = { sessionId, handshakeId, deviceId, conversationId,
+      nonce: b64encode(crypto.getRandomValues(new Uint8Array(16))),
+      crypto: { ephemeral: null, identity: null, sessionKeys: null },
+      state: { status: 'creating', handshake_id: handshakeId, conversation_id: conversationId },
+      messages: [], draft: '', outSeq: 0, inSeq: 0, closed: false, abort: new AbortController() };
+    this.sessions[sessionId] = sess; this.switchTo(sessionId);
     try {
-      const { keyPair, publicKeyB64 } = await E2E.generateKeyPair();
-      ephemeralPublicKey = publicKeyB64;
-      cryptoState = { keyPair, sessionKeys: null };
-    } catch (e) {
-      ephemeralPublicKey = b64encode(crypto.getRandomValues(new Uint8Array(32)));
-    }
-
-    const sess = {
-      sessionId, handshakeId, deviceId, nonce, ephemeralPublicKey,
-      crypto: cryptoState,
-      state: { status: 'creating', handshake_id: handshakeId, conversation_id: '' },
-      messages: [],
-      outSeq: 0,
-      inSeq: 0,
-      _sseActive: false,
-    };
-    this.sessions[sessionId] = sess;
-    sess.messages.push({ type: 'system', text: 'Creating session with ' + deviceId + '...' });
-    this.switchTo(sessionId);
-    this.renderList();
-
-    try {
-      const r = await api('/sessions/' + sessionId + '/handshake/client-init', {
-        method: 'POST',
-        body: JSON.stringify({
-          device_id: deviceId,
-          handshake_id: handshakeId,
-          client_ephemeral_public_key: ephemeralPublicKey,
-          client_session_nonce: nonce,
-        }),
-      });
-      const data = await r.json();
-      sess.state = data;
-      sess.messages.push({ type: 'system', text: 'Handshake initiated: ' + (data.relay_status || data.status) });
-      this.renderChat();
-      this.renderList();
-      this._startEventStream(sessionId);
-      if (data.status !== 'agent_acknowledged') {
-        this._pollHandshake(sessionId);
-      } else {
-        await this._onHandshakeComplete(sessionId, data);
+      const ephemeral = await CommandsRelayV2.generateClientEphemeral();
+      if (!this.live(sess)) { ephemeral.dispose(); return; }
+      sess.crypto.ephemeral = ephemeral;
+      const identityResponse = await api('/devices/' + encodeURIComponent(deviceId) + '/identity-key', { signal: sess.abort.signal });
+      if (!this.live(sess)) return;
+      if (!identityResponse.ok) throw new Error('The agent identity could not be loaded. Update and restart the agent.');
+      sess.crypto.identity = CommandsRelayV2.validateIdentity(await identityResponse.json());
+      if (!this.live(sess)) return;
+      const response = await api('/sessions/' + sessionId + '/handshake/client-init', {
+        method: 'POST', signal: sess.abort.signal,
+        body: JSON.stringify({ device_id: deviceId, handshake_id: handshakeId,
+          client_instance_id: this.clientInstanceId(),
+          conversation_id: conversationId, protocol_version: CommandsRelayV2.protocolVersion,
+          crypto_suite: CommandsRelayV2.suite,
+          client_ephemeral_public_key: ephemeral.publicKeyRawBase64, client_session_nonce: sess.nonce }) });
+      const data = await response.json();
+      if (!this.live(sess)) return;
+      if (!response.ok) throw new Error(data.error || 'Post-quantum handshake failed. Update the gateway and agent.');
+      for (const [name, expected] of [['session_id', sessionId], ['handshake_id', handshakeId], ['conversation_id', conversationId]]) {
+        if (name in data && data[name] !== expected) throw new Error('Handshake context mismatch');
       }
-    } catch (e) {
-      sess.messages.push({ type: 'system', text: 'Error: ' + e.message });
-      sess.state.status = 'error';
-      this.renderChat();
-      this.renderList();
+      sess.registered = true;
+      this._checkHandshakeStatus(sess, data);
+      sess.state.status = 'awaiting_agent';
+      this.renderChat(); this.renderList();
+      this._startEventStream(sessionId);
+      // A fast ACK can win the race with client-init. Older gateways return
+      // only the status in that case. Obtain the signed ACK via GET or SSE.
+      const acknowledged = data.status === 'agent_acknowledged';
+      const complete = ['agent_kem_ciphertext', 'agent_identity_signature',
+        'agent_pq_identity_signature', 'transcript_hash'].every(key => typeof data[key] === 'string' && data[key].trim());
+      if (acknowledged && complete) await this._onHandshakeComplete(sessionId, data);
+      else this._pollHandshake(sessionId, acknowledged);
+    } catch (error) { if (this.live(sess)) this.fail(sess, error); }
+  },
+
+  _checkHandshakeStatus(sess, data) {
+    if (data.status === 'cancelled') {
+      sess.registered = false;
+      throw new Error('The session was cancelled. Reconnect to continue.');
+    }
+    if (data.status === 'agent_error' || data.status === 'handshake_failed') {
+      throw new Error(data.last_error || 'Update the agent for post-quantum encryption.');
     }
   },
 
-  async _pollHandshake(sessionId) {
+  async _pollHandshake(sessionId, immediate = false) {
     const sess = this.sessions[sessionId];
-    if (!sess) return;
-    for (let i = 0; i < 60; i++) {
-      await sleep(2000);
-      if (!this.sessions[sessionId]) return;
+    for (let i = 0; sess && this.live(sess) && !sess.crypto.sessionKeys && i < 60; i++) {
+      if (!immediate || i > 0) await sleep(2000);
+      if (!this.live(sess) || sess.crypto.sessionKeys) return;
       try {
-        const r = await api('/sessions/' + sessionId + '/handshake/' + sess.handshakeId);
-        if (!r.ok) continue;
-        const data = await r.json();
-        sess.state = { ...sess.state, ...data };
-        this.renderList();
-        if (data.status === 'agent_acknowledged') {
-          await this._onHandshakeComplete(sessionId, data);
-          return;
-        }
-      } catch (e) { }
+        const response = await api('/sessions/' + sessionId + '/handshake/' + sess.handshakeId, { signal: sess.abort.signal });
+        if (!this.live(sess) || sess.handshakePromise) return;
+        if (!response.ok) throw new Error('Handshake polling failed. Reconnect to try again.');
+        const data = await response.json();
+        if (!this.live(sess) || sess.handshakePromise) return;
+        this._checkHandshakeStatus(sess, data);
+        if (data.status === 'agent_acknowledged') { await this._onHandshakeComplete(sessionId, data); return; }
+      } catch (error) { if (this.live(sess) && !sess.handshakePromise) this.fail(sess, error); return; }
     }
-    sess.messages.push({ type: 'system', text: 'Handshake timed out waiting for agent' });
-    this.renderChat();
+    if (sess && this.live(sess) && !sess.handshakePromise) this.fail(sess, new Error('Handshake timed out waiting for agent'));
   },
 
   async _onHandshakeComplete(sessionId, data) {
     const sess = this.sessions[sessionId];
-    if (!sess) return;
-    sess.messages.push({ type: 'system', text: 'Agent acknowledged handshake' });
-    sess.state.status = 'agent_acknowledged';
-    sess.state.conversation_id = data.conversation_id || sess.state.conversation_id;
-    if (sess.crypto && data.agent_ephemeral_public_key) {
+    if (!sess || !this.live(sess) || sess.crypto.sessionKeys) return;
+    if (sess.handshakePromise) return sess.handshakePromise;
+    sess.handshakePromise = (async () => {
       try {
-        const transcriptHash = await E2E.buildTranscriptHash(
-          sess.sessionId, sess.handshakeId, sess.ephemeralPublicKey,
-          sess.nonce, data.agent_ephemeral_public_key
-        );
-        if (data.transcript_hash && transcriptHash !== data.transcript_hash) {
-          throw new Error('transcript hash mismatch');
-        }
-        sess.crypto.sessionKeys = await E2E.deriveSessionKeys(
-          sess.crypto.keyPair.privateKey, data.agent_ephemeral_public_key, transcriptHash
-        );
-        sess.messages.push({ type: 'system', text: 'E2E encryption established (X25519 + HKDF + AES-GCM)' });
-      } catch (e) {
-        sess.messages.push({ type: 'system', text: 'E2E key derivation failed: ' + e.message });
-        sess.crypto = null;
-      }
-    }
-    this.renderChat();
-    this.renderList();
+        const keys = await CommandsRelayV2.finishHandshake({ ephemeral: sess.crypto.ephemeral,
+          identity: sess.crypto.identity, ack: data,
+          context: { sessionId, handshakeId: sess.handshakeId, deviceId: sess.deviceId,
+            conversationId: sess.conversationId, clientSessionNonce: sess.nonce } });
+        if (!this.live(sess)) { for (const key of Object.values(keys)) key.fill(0); return; }
+        sess.crypto.sessionKeys = keys; sess.state.status = 'agent_acknowledged';
+        sess.messages.push({ type: 'system', text: 'Post-quantum encrypted connection established (ML-KEM-768, ML-DSA-65, Ed25519, AES-256-GCM)' });
+        this.renderChat(); this.renderList();
+      } catch (error) { if (this.live(sess)) this.fail(sess, error); }
+    })();
+    return sess.handshakePromise;
   },
 
   async _startEventStream(sessionId) {
     const sess = this.sessions[sessionId];
     if (!sess) return;
-    sess._sseActive = true;
-    while (sess._sseActive && this.sessions[sessionId]) {
+    let failures = 0;
+    while (this.live(sess)) {
       try {
-        const r = await Auth.apiFetch(GW + '/sessions/' + sessionId + '/events');
-        if (!r.ok || !r.body) { await sleep(3000); continue; }
-        const reader = r.body.getReader();
-        const decoder = new TextDecoder();
-        let buf = '';
-        while (sess._sseActive) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buf += decoder.decode(value, { stream: true });
-          const lines = buf.split('\n');
-          buf = lines.pop();
-          let eventType = '';
-          for (const line of lines) {
-            if (line.startsWith('event: ')) {
-              eventType = line.slice(7).trim();
-            } else if (line.startsWith('data: ')) {
-              try {
-                const evt = JSON.parse(line.slice(6));
-                this._handleSessionEvent(sessionId, eventType, evt);
-              } catch (e) { }
-              eventType = '';
-            }
+        const headers = {};
+        if (sess._lastEventId) headers['Last-Event-ID'] = sess._lastEventId;
+        const r = await api('/sessions/' + sessionId + '/events', { headers, signal: sess.abort.signal });
+        if (!this.live(sess)) return;
+        // Auth.apiFetch already performed any required token refresh.
+        if ([401, 403, 404, 409].includes(r.status)) {
+          sess.registered = false;
+          this.fail(sess, new Error('This session ended or access was revoked.'));
+          return;
+        }
+        if (!r.ok || !r.body) {
+          await r.body?.cancel();
+          throw new Error('Unable to open session stream');
+        }
+        let eventType = '', eventId = '';
+        for await (const line of streamLines(r.body)) {
+          if (!this.live(sess)) return;
+          if (/^:\s*(authorization_revoked|session_cancelled)$/.test(line)) {
+            sess.registered = false;
+            this.fail(sess, new Error('This session ended or access was revoked.'));
+            return;
+          }
+          if (line === ':heartbeat' || line === ': heartbeat') failures = 0;
+          if (line.startsWith('id:')) eventId = line.slice(3).trim();
+          else if (line.startsWith('event:')) eventType = line.slice(6).trim();
+          else if (line.startsWith('data:')) {
+            let evt;
+            try { evt = JSON.parse(line.slice(5)); }
+            catch { this.fail(sess, new Error('Invalid relay event. Reconnect to continue.')); return; }
+            await this._handleSessionEvent(sessionId, eventType, evt);
+            if (!this.live(sess)) return;
+            failures = 0;
+            if (eventId) sess._lastEventId = eventId;
+            eventType = ''; eventId = '';
           }
         }
-      } catch (e) { }
-      if (sess._sseActive) await sleep(3000);
+      } catch (error) {
+        if (!this.live(sess)) return;
+        if (error instanceof OversizedEvent) {
+          this.fail(sess, new Error('Relay event exceeds size limit'));
+          return;
+        }
+      }
+      if (!this.live(sess)) return;
+      if (++failures >= 5) {
+        this.fail(sess, new Error('The session stream stopped responding. Reconnect to continue.'));
+        return;
+      }
+      await sleep(1000 * 2 ** (failures - 1));
     }
   },
 
   async _handleSessionEvent(sessionId, eventType, evt) {
     const sess = this.sessions[sessionId];
+    if (!sess || !this.live(sess)) return;
+    try {
+      if (evt.session_id !== sessionId || (evt.handshake_id != null && evt.handshake_id !== sess.handshakeId)) throw new Error('Relay context mismatch');
+      if (evt.type === 'session.handshake.ack') {
+        if (evt.status === 'error' || evt.status === 'agent_error') throw new Error('The agent declined the post-quantum connection. Update and restart it.');
+        await this._onHandshakeComplete(sessionId, evt); return;
+      }
+      if (sess.handshakePromise) await sess.handshakePromise;
+      if (!this.live(sess)) return;
+      if (evt.encrypted !== true) {
+        if (['session.error', 'session.ended', 'session.cancelled'].includes(evt.type)) throw new Error('The remote session ended. Reconnect to continue.');
+        if (['session.progress', 'session.result', 'session.control', 'session.message'].includes(evt.type)) throw new Error('Unencrypted content was rejected');
+        return;
+      }
+      if (!sess.crypto.sessionKeys || evt.alg !== 'aes-256-gcm' || evt.direction !== 'agent_to_client' ||
+          evt.seq !== sess.inSeq + 1 || typeof evt.message_id !== 'string' || !evt.message_id || evt.message_id.length > 512) throw new Error('Invalid encrypted frame or sequence');
+      const aad = E2E.buildAad(sessionId, evt.message_id, evt.seq, 'agent_to_client');
+      if (evt.aad != null && evt.aad !== aad) throw new Error('Relay authentication context mismatch');
+      const plain = await E2E.decrypt(sess.crypto.sessionKeys.agentToClient, 'agent_to_client', evt.seq, evt.nonce, evt.ciphertext, evt.tag, aad);
+      if (!this.live(sess)) return;
+      const inner = JSON.parse(plain);
+      if (inner.type !== evt.type || inner.session_id !== sessionId || inner.message_id !== evt.message_id || inner.conversation_id !== sess.conversationId) throw new Error('Authenticated relay context mismatch');
+      sess.inSeq++;
+      // A matching, authenticated reply also resolves uncertain delivery if
+      // the relay's HTTP response was lost or arrived after the reply.
+      if (sess.outgoing?.messageId === inner.message_id) {
+        sess.outgoing.type = 'sent';
+        sess.outgoing = null;
+        if (sess.state.status === 'delivery_unconfirmed') {
+          this.clearDeliveredDraft(sess);
+          sess.state.status = 'agent_acknowledged';
+          this.renderList();
+        }
+      }
+      sess.messages.push({ type: 'received', text: JSON.stringify(inner, null, 2), label: inner.type, ts: new Date().toISOString() });
+      if (this.activeId === sessionId) this.renderChat();
+    } catch (error) { if (this.live(sess)) this.fail(sess, error); }
+  },
+
+  editDraft(value) {
+    const sess = this.sessions[this.activeId];
     if (!sess) return;
-    if (evt.type === 'session.handshake.ack') {
-      if (sess.state.status !== 'agent_acknowledged') {
-        await this._onHandshakeComplete(sessionId, evt);
-      }
-      return;
+    sess.draft = value;
+    // Even a new draft with identical text belongs to a later edit.
+    sess.submittedDraft = null;
+  },
+
+  clearDeliveredDraft(sess) {
+    // Never erase edits made during encryption or while awaiting the POST.
+    if (this.activeId === sess.sessionId) {
+      const input = $('#msg-input');
+      if (input.value === sess.submittedDraft) input.value = '';
+      sess.draft = input.value;
+    } else if (sess.draft === sess.submittedDraft) {
+      sess.draft = '';
     }
-    let text = '';
-    const isEncrypted = evt.encrypted === true;
-    if (isEncrypted && sess.crypto?.sessionKeys) {
-      try {
-        const seq = typeof evt.seq === 'number' ? evt.seq : parseInt(evt.seq, 10);
-        const decrypted = await E2E.decrypt(
-          sess.crypto.sessionKeys.agentToClient, 'agent_to_client', seq,
-          evt.nonce, evt.ciphertext, evt.tag, evt.aad
-        );
-        try { text = JSON.stringify(JSON.parse(decrypted), null, 2); } catch (e) { text = decrypted; }
-      } catch (e) {
-        text = '[Encrypted - decryption failed: ' + e.message + ']\n' + JSON.stringify(evt, null, 2);
-      }
-    } else if (isEncrypted) {
-      text = '[Encrypted payload]\n' + JSON.stringify({ seq: evt.seq, type: evt.type }, null, 2);
-    } else {
-      text = JSON.stringify(evt, null, 2);
-    }
-    const msgType = evt.type || eventType || 'event';
-    sess.messages.push({ type: 'received', text, label: msgType, ts: evt.received_at || new Date().toISOString() });
-    if (this.activeId === sessionId) this.renderChat();
+    sess.submittedDraft = null;
   },
 
   async send() {
     const sess = this.sessions[this.activeId];
-    if (!sess || sess.state.status !== 'agent_acknowledged') return;
-    const input = $('#msg-input');
-    const text = input.value.trim();
+    if (!sess || !this.live(sess) || sess.sending || !sess.crypto?.sessionKeys || sess.state.status !== 'agent_acknowledged') return;
+    const input = $('#msg-input'), draft = input.value, text = draft.trim();
     if (!text) return;
-    input.value = '';
-    sess.outSeq++;
-    const idempotencyKey = genId('idem');
-    const messageId = genId('msg');
-    let body;
-    if (sess.crypto?.sessionKeys) {
-      try {
-        const seq = sess.outSeq;
-        const aad = E2E.buildAad(sess.sessionId, messageId, seq, 'client_to_agent');
-        const plaintext = JSON.stringify({
-          session_id: sess.sessionId,
-          message_id: messageId,
-          prompt: text,
-        });
-        const frame = await E2E.encrypt(sess.crypto.sessionKeys.clientToAgent, 'client_to_agent', seq, plaintext, aad);
-        body = {
-          ...frame, type: 'session.message',
-          session_id: sess.sessionId, message_id: messageId,
-          handshake_id: sess.handshakeId,
-          ...(sess.state.conversation_id ? { conversation_id: sess.state.conversation_id } : {}),
-        };
-      } catch (e) {
-        sess.messages.push({ type: 'system', text: 'Encryption failed: ' + e.message });
-        this.renderChat();
-        return;
-      }
-    } else {
-      body = { content: text, conversation_id: sess.state.conversation_id };
-    }
-    sess.messages.push({ type: 'sent', text, ts: new Date().toISOString() });
+    if (new TextEncoder().encode(text).length > 1000000) { alert('Message exceeds 1 MB.'); return; }
+    sess.sending = true;
+    sess.draft = draft;
+    sess.submittedDraft = draft;
     this.renderChat();
+    const messageId = genId('msg'), idempotencyKey = genId('idem'), seq = ++sess.outSeq;
     try {
-      const r = await api('/sessions/' + this.activeId + '/messages', {
-        method: 'POST',
-        headers: { 'X-Idempotency-Key': idempotencyKey },
-        body: JSON.stringify(body),
-      });
-      if (!r.ok) {
-        const err = await r.json().catch(() => ({}));
-        sess.messages.push({ type: 'system', text: 'Send error: ' + (err.error || r.status) });
-        this.renderChat();
-      }
-    } catch (e) {
-      sess.messages.push({ type: 'system', text: 'Send failed: ' + e.message });
+      const aad = E2E.buildAad(sess.sessionId, messageId, seq, 'client_to_agent');
+      const frame = await E2E.encrypt(sess.crypto.sessionKeys.clientToAgent, 'client_to_agent', seq,
+        JSON.stringify({ kind: 'prompt', session_id: sess.sessionId, message_id: messageId, conversation_id: sess.conversationId, prompt: text }), aad);
+      if (!this.live(sess)) return;
+      const outgoing = { type: 'sending', text, messageId, ts: new Date().toISOString() };
+      sess.outgoing = outgoing;
+      sess.messages.push(outgoing);
       this.renderChat();
+      // Do not retry an ambiguous POST. Another sequence could leave a gap
+      // on the agent, and replaying a prompt could run the same work twice.
+      let response, result;
+      try {
+        response = await api('/sessions/' + sess.sessionId + '/messages', { method: 'POST', signal: sess.abort.signal,
+          headers: { 'X-Idempotency-Key': idempotencyKey },
+          body: JSON.stringify({ ...frame, type: 'session.message', session_id: sess.sessionId, message_id: messageId,
+            handshake_id: sess.handshakeId, conversation_id: sess.conversationId, message_kind: 'prompt' }) });
+        result = await response.json();
+      } catch { /* Keep listening for proof of delivery on the encrypted stream. */ }
+      if (!this.live(sess)) return;
+      if (outgoing.type !== 'sent') {
+        const priorAttempt = response?.status === 409 &&
+          ['duplicate_request', 'replay_detected'].includes(result?.error);
+        const notRelayed = response?.status === 503 &&
+          ['agent_unavailable', 'usage_unavailable', 'device_ownership_unavailable'].includes(result?.error);
+        if (notRelayed || (response && !response.ok && response.status < 500 && !priorAttempt)) {
+          outgoing.type = 'rejected';
+          this.fail(sess, new Error('The gateway rejected the message (HTTP ' + response.status + '). Copy the message into a new session to try again.'));
+          return;
+        }
+        if (response?.ok && result?.status === 'forwarded_to_agent') {
+          outgoing.type = 'sent';
+          sess.outgoing = null;
+        } else {
+          outgoing.type = 'unconfirmed';
+          sess.state.status = 'delivery_unconfirmed';
+          this.renderList();
+          return;
+        }
+      }
+      this.clearDeliveredDraft(sess);
+    } catch (error) { if (this.live(sess)) this.fail(sess, error); }
+    finally {
+      sess.sending = false;
+      if (this.sessions[this.activeId] === sess) this.renderChat();
+    }
+  },
+
+  async endActive() {
+    const sess = this.sessions[this.activeId];
+    if (!sess?.registered || sess.ending) return;
+    sess.ending = true;
+    // Retire locally before the POST. No further sends or key derivations
+    // should race a cancel with an uncertain outcome. The POST is idempotent.
+    this.dispose(sess);
+    sess.state.status = 'ending';
+    this.renderChat(); this.renderList();
+    try {
+      const response = await api('/sessions/' + sess.sessionId + '/cancel', { method: 'POST' });
+      if (!response.ok) throw new Error('Cancellation failed');
+      sess.registered = false;
+      sess.state.status = 'ended';
+    } catch {
+      sess.state.status = 'end unconfirmed';
+      sess.messages.push({type: 'system', text: 'The gateway could not confirm cancellation. Try ending this session again.'});
+    } finally {
+      sess.ending = false;
+      if (this.sessions[sess.sessionId] === sess) { this.renderChat(); this.renderList(); }
     }
   },
 
   switchTo(sessionId) {
+    const input = $('#msg-input');
+    const previous = this.sessions[this.activeId];
+    if (previous) previous.draft = input.value;
     this.activeId = sessionId;
+    input.value = this.sessions[sessionId]?.draft || '';
     this.renderList();
     this.renderChat();
   },
@@ -1038,8 +1222,21 @@ const Sessions = {
     const name = device?.display_name || sess.deviceId;
     const cryptoLabel = sess.crypto?.sessionKeys ? ' (encrypted)' : '';
     $('#chat-header').innerHTML = `${esc(name)}<span class="status-badge ${statusClass}">${esc(sess.state.status || 'unknown')}${cryptoLabel}</span>`;
+    if (sess.registered) {
+      const end = document.createElement('button');
+      end.className = 'small secondary';
+      end.textContent = sess.ending ? 'Ending…' : 'End session';
+      end.disabled = !!sess.ending;
+      end.onclick = () => this.endActive();
+      $('#chat-header').append(' ', end);
+    }
     const msgs = sess.messages.map(m => {
       if (m.type === 'system') return `<div class="msg system">${esc(m.text)}</div>`;
+      if (['sending', 'unconfirmed', 'rejected'].includes(m.type)) {
+        const label = m.type === 'sending' ? 'Sending…' : m.type === 'rejected' ? 'Not sent' :
+          'Delivery unconfirmed. The agent may have received this message. Wait for a reply before trying again.';
+        return '<div class="msg unconfirmed"><div>' + esc(m.text) + '</div><strong>' + label + '</strong></div>';
+      }
       if (m.type === 'sent') return `<div class="msg sent"><div>${esc(m.text)}</div><div class="ts">${timeAgo(m.ts)}</div></div>`;
       const label = m.label ? `<div style="font-size:11px;color:var(--accent);margin-bottom:4px">${esc(m.label)}</div>` : '';
       return `<div class="msg received">${label}<pre style="margin:0;white-space:pre-wrap">${esc(m.text)}</pre><div class="ts">${timeAgo(m.ts)}</div></div>`;
@@ -1047,15 +1244,21 @@ const Sessions = {
     $('#chat-messages').innerHTML = msgs || '<div class="empty">No messages yet</div>';
     const el = $('#chat-messages');
     el.scrollTop = el.scrollHeight;
-    $('#chat-input').style.display = sess.state.status === 'agent_acknowledged' ? 'flex' : 'none';
+    const canSend = this.live(sess) && sess.state.status === 'agent_acknowledged';
+    const input = $('#msg-input');
+    input.readOnly = !canSend;
+    $('#msg-send').disabled = !canSend || !!sess.sending;
+    $('#chat-input').style.display = canSend || input.value ? 'flex' : 'none';
   },
 
   cleanup() {
     for (const id of Object.keys(this.sessions)) {
-      this.sessions[id]._sseActive = false;
+      this.dispose(this.sessions[id]);
     }
     this.sessions = {};
     this.activeId = null;
+    $('#msg-input').value = '';
+    this.renderChat(); this.renderList();
   }
 };
 
@@ -1174,10 +1377,60 @@ function initTabs() {
   });
 }
 
+// ========== Share Acceptance (invite URL handler) ==========
+async function handleShareInvite() {
+  // Check both the URL hash and sessionStorage for a pending invite token.
+  // The sessionStorage path covers the case where an unauthenticated user
+  // clicked an invite link, was redirected to OAuth login, and is now
+  // returning after successful authentication.
+  let token = '';
+  const hash = location.hash || '';
+  const match = hash.match(/^#\/share\/(.+)$/);
+  if (match) {
+    token = decodeURIComponent(match[1]);
+  }
+  if (!token) {
+    token = sessionStorage.getItem(PENDING_INVITE_KEY) || '';
+  }
+  if (!token) return false;
+
+  // Clear persisted invite token now that we're processing it
+  sessionStorage.removeItem(PENDING_INVITE_KEY);
+
+  if (!Auth.tokens) {
+    // Not authenticated yet — the token was already persisted to
+    // sessionStorage during Auth.init(), so it will be processed
+    // after the user completes login.
+    sessionStorage.setItem(PENDING_INVITE_KEY, token);
+    return true;
+  }
+  try {
+    const r = await api('/shares/invites/accept', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+    const data = await r.json();
+    if (r.ok) {
+      history.replaceState(null, '', location.pathname);
+      alert('Share invite accepted! Device: ' + (data.deviceId || 'unknown'));
+    } else {
+      alert('Failed to accept invite: ' + (data.error || r.statusText));
+    }
+  } catch (e) {
+    alert('Failed to accept invite: ' + e.message);
+  }
+  // Clear the hash regardless
+  history.replaceState(null, '', location.pathname);
+  return true;
+}
+
 // ========== App ==========
 const App = {
   async init() {
     initTabs();
+    // Handle share invite URLs before normal initialization
+    await handleShareInvite();
     Dashboard.refresh();
     await Devices.load();
     Devices.startSSE();

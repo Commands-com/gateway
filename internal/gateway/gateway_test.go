@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -169,6 +170,65 @@ func TestShareInviteAcceptAndList(t *testing.T) {
 	}
 }
 
+func TestCreateShareInviteRejectsCJSONUnsafeGrantExpiry(t *testing.T) {
+	for _, grantExpiresAt := range []int64{-1, maxShareGrantCJSONInteger + 1} {
+		t.Run(fmt.Sprintf("expiry_%d", grantExpiresAt), func(t *testing.T) {
+			h := NewHandler(&config.Config{
+				FrontendURL:   "https://frontend.example",
+				StateBackend:  config.StateBackendMemory,
+				PublicBaseURL: "http://localhost:8080",
+			})
+			app := newGatewayTestApp(h)
+
+			identityKey, _ := testEd25519Identity("owner-expiry")
+			mustDoJSON(t, app, "PUT", "/gateway/v1/devices/devexpiry1/identity-key", identityPayload(identityKey), "owner1", "owner@example.com", fiber.StatusNoContent)
+			mustDoJSON(t, app, "POST", "/gateway/v1/shares/invites", map[string]any{
+				"deviceId":       "devexpiry1",
+				"email":          "collab@example.com",
+				"grantExpiresAt": grantExpiresAt,
+			}, "owner1", "owner@example.com", fiber.StatusBadRequest)
+
+			if count, err := h.store.CountShareGrants(context.Background()); err != nil || count != 0 {
+				t.Fatalf("invalid expiry persisted a grant: count=%d err=%v", count, err)
+			}
+		})
+	}
+}
+
+func TestRevokeShareGrantNormalizesLegacyUnsafeExpiry(t *testing.T) {
+	store := NewInMemoryStateStore()
+	const grantID = "grant-legacy-unsafe-expiry"
+	store.mu.Lock()
+	store.grants[grantID] = &shareGrant{
+		GrantID:              grantID,
+		DeviceID:             "device-a",
+		OwnerUID:             "owner1",
+		GranteeEmail:         "collab@example.com",
+		Role:                 "collaborator",
+		Status:               "pending",
+		InviteTokenExpiresAt: 1000,
+		GrantExpiresAt:       maxShareGrantCJSONInteger + 1,
+		CreatedAt:            10,
+		UpdatedAt:            10,
+	}
+	store.mu.Unlock()
+	h := NewHandlerWithOptions(&config.Config{
+		FrontendURL:   "https://frontend.example",
+		StateBackend:  config.StateBackendMemory,
+		PublicBaseURL: "http://localhost:8080",
+	}, HandlerOptions{Store: store})
+	app := newGatewayTestApp(h)
+
+	resp := mustDoJSON(t, app, "POST", "/gateway/v1/shares/grants/"+grantID+"/revoke", nil, "owner1", "owner@example.com", fiber.StatusOK)
+	if resp["status"] != "revoked" {
+		t.Fatalf("unexpected revoke response: %v", resp)
+	}
+	persisted, found, err := store.GetShareGrant(context.Background(), grantID)
+	if err != nil || !found || persisted.Status != "revoked" || persisted.GrantExpiresAt != 0 {
+		t.Fatalf("legacy expiry was not normalized during revoke: grant=%+v found=%v err=%v", persisted, found, err)
+	}
+}
+
 func TestShareGrantIndexMaintainedOnRevoke(t *testing.T) {
 	h := NewHandler(&config.Config{
 		FrontendURL:   "https://frontend.example",
@@ -326,6 +386,74 @@ func TestSessionMessageCreatesEventAndEnforcesMembership(t *testing.T) {
 	}, "stranger1", "stranger@example.com", fiber.StatusForbidden, map[string]string{"X-Idempotency-Key": "idem-2"})
 }
 
+func TestSessionMessageEnforcesDailyUsageLimit(t *testing.T) {
+	h := NewHandler(&config.Config{
+		FrontendURL:              "https://frontend.example",
+		StateBackend:             config.StateBackendMemory,
+		PublicBaseURL:            "http://localhost:8080",
+		EnforceUsageEntitlements: true,
+		FreeDailyMessageLimit:    1,
+	})
+	app := newGatewayTestApp(h)
+
+	ownerIdentityKey, ownerIdentityPriv := testEd25519Identity("owner1")
+	mustDoJSON(t, app, "PUT", "/gateway/v1/devices/devowner1/identity-key", identityPayload(ownerIdentityKey), "owner1", "owner@example.com", fiber.StatusNoContent)
+
+	clientEphemeral := testX25519Public("client-ephemeral")
+	clientNonce := testNonce("client-nonce")
+	handshakeID := "hs_usage_limit_1"
+	handshake := mustDoJSON(t, app, "POST", "/gateway/v1/sessions/sessusage1/handshake/client-init", map[string]any{
+		"device_id":                   "devowner1",
+		"client_ephemeral_public_key": clientEphemeral,
+		"client_session_nonce":        clientNonce,
+		"handshake_id":                handshakeID,
+	}, "owner1", "owner@example.com", fiber.StatusAccepted)
+	if handshake["status"] != "pending_agent_connection" {
+		t.Fatalf("expected handshake status pending_agent_connection, got %v", handshake["status"])
+	}
+
+	ackPayload := testSignedHandshakeAck(t, "sessusage1", handshakeID, clientEphemeral, clientNonce, ownerIdentityPriv)
+	ackPayload["device_id"] = "devowner1"
+	ackPayload["handshake_id"] = handshakeID
+	mustDoJSON(t, app, "POST", "/gateway/v1/sessions/sessusage1/handshake/agent-ack", ackPayload, "owner1", "owner@example.com", fiber.StatusAccepted)
+
+	h.mu.Lock()
+	h.agents["devowner1"] = &agentConn{deviceID: "devowner1", ownerUID: "owner1"}
+	h.mu.Unlock()
+	h.agentWriteFn = func(_ *agentConn, payload map[string]any) error {
+		return nil
+	}
+
+	mustDoJSONWithHeaders(t, app, "POST", "/gateway/v1/sessions/sessusage1/messages", map[string]any{
+		"message_id": "usage-msg-1",
+		"encrypted":  true,
+		"ciphertext": "abc",
+		"nonce":      "def",
+		"tag":        "ghi",
+		"seq":        1,
+	}, "owner1", "owner@example.com", fiber.StatusAccepted, map[string]string{"X-Idempotency-Key": "usage-idem-1"})
+
+	limitResp := mustDoJSONWithHeaders(t, app, "POST", "/gateway/v1/sessions/sessusage1/messages", map[string]any{
+		"message_id": "usage-msg-2",
+		"encrypted":  true,
+		"ciphertext": "abc",
+		"nonce":      "def",
+		"tag":        "ghi",
+		"seq":        2,
+	}, "owner1", "owner@example.com", fiber.StatusPaymentRequired, map[string]string{"X-Idempotency-Key": "usage-idem-2"})
+	if limitResp["error"] != "daily_message_limit_exceeded" {
+		t.Fatalf("expected daily_message_limit_exceeded, got %v", limitResp["error"])
+	}
+
+	usageResp := mustDoJSON(t, app, "GET", "/gateway/v1/usage", nil, "owner1", "owner@example.com", fiber.StatusOK)
+	if usageResp["messagesToday"] != float64(1) {
+		t.Fatalf("expected messagesToday=1, got %v", usageResp["messagesToday"])
+	}
+	if usageResp["daily_limit"] != float64(1) {
+		t.Fatalf("expected daily_limit=1, got %v", usageResp["daily_limit"])
+	}
+}
+
 func newGatewayTestApp(h *Handler) *fiber.App {
 	app := fiber.New()
 	app.Use(func(c fiber.Ctx) error {
@@ -342,6 +470,7 @@ func newGatewayTestApp(h *Handler) *fiber.App {
 
 	group := app.Group("/gateway/v1")
 	group.Get("/devices", h.ListDevices)
+	group.Get("/usage", h.GetUsage)
 	group.Put("/devices/:device_id/identity-key", h.PutDeviceIdentityKey)
 	group.Get("/devices/:device_id/identity-key", h.GetDeviceIdentityKey)
 	group.Post("/shares/invites", h.CreateShareInvite)
@@ -353,6 +482,7 @@ func newGatewayTestApp(h *Handler) *fiber.App {
 	group.Get("/sessions/:session_id/handshake/:handshake_id", h.GetHandshake)
 	group.Post("/sessions/:session_id/handshake/agent-ack", h.PostHandshakeAgentAck)
 	group.Post("/sessions/:session_id/messages", h.PostSessionMessage)
+	group.Post("/sessions/:session_id/cancel", h.PostSessionCancel)
 	group.Get("/sessions/:session_id/events", h.GetSessionEvents)
 
 	return app

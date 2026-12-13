@@ -1,58 +1,74 @@
 package gateway
 
 import (
+	"strings"
+
 	"github.com/gofiber/fiber/v3"
 
 	"oss-commands-gateway/internal/auth"
 )
 
-// Health returns a minimal status when unauthenticated, or detailed stats when
-// called by an authenticated user.
-//
-// The user-scoped counters (devices, grants, sessions, routes) are filtered
-// by the caller's UID so the dashboard tiles match the corresponding tab
-// listings. The node-local operational counters (agents, tunnels, inflight,
-// event_backlogs) remain whole-node metrics — they represent what this
-// gateway instance is currently handling and are not meaningful to scope by
-// user identity.
+// isSuperAdminUID checks whether the given UID is in the configured
+// super-admin list.
+func (h *Handler) isSuperAdminUID(uid string) bool {
+	uid = strings.TrimSpace(uid)
+	if uid == "" || h.cfg == nil {
+		return false
+	}
+	for _, superUID := range h.cfg.SuperAdminUIDs {
+		if strings.TrimSpace(superUID) == uid {
+			return true
+		}
+	}
+	return false
+}
+
+// Health exposes only the caller's counters to regular users. Node and
+// gateway-wide metrics are reserved for super-admins.
 func (h *Handler) Health(c fiber.Ctx) error {
 	principal := auth.PrincipalFromContext(c)
-	if principal == nil {
+	if principal == nil || strings.TrimSpace(principal.UID) == "" {
 		// Unauthenticated: return minimal response only
 		return c.JSON(fiber.Map{
 			"status": "ok",
 		})
 	}
 
-	ctx := c.Context()
 	uid := principal.UID
-
-	devices, _ := h.store.CountDevicesByOwner(ctx, uid)
-
-	ownedRoutes, _ := h.store.ListIntegrationRoutesByOwner(ctx, uid)
-	routes := len(ownedRoutes)
-
-	// No owner index exists for grants or sessions, so filter in memory.
-	// The in-memory state store's List* methods already clone each record,
-	// which is acceptable here — /health is not on any hot path.
-	grants := 0
-	if allGrants, err := h.store.ListShareGrants(ctx); err == nil {
-		for _, grant := range allGrants {
-			if grant != nil && grant.OwnerUID == uid {
-				grants++
+	if !h.isSuperAdminUID(uid) {
+		ctx := c.Context()
+		// Follow owner and device indexes instead of scanning every tenant's
+		// sessions and grants on each dashboard refresh.
+		devices, _ := h.store.ListDevicesByOwner(ctx, uid)
+		routes, _ := h.store.ListIntegrationRoutesByOwner(ctx, uid)
+		var grants, sessions int
+		for _, dev := range devices {
+			deviceGrants, _ := h.store.ListShareGrantsByDevice(ctx, dev.DeviceID)
+			for _, g := range deviceGrants {
+				if g != nil && g.OwnerUID == uid {
+					grants++
+				}
+			}
+			deviceSessions, _ := h.store.ListSessionsByDevice(ctx, dev.DeviceID)
+			for _, s := range deviceSessions {
+				if s != nil && s.OwnerUID == uid {
+					sessions++
+				}
 			}
 		}
-	}
-	sessions := 0
-	if allSessions, err := h.store.ListSessions(ctx); err == nil {
-		for _, sess := range allSessions {
-			if sess != nil && sess.OwnerUID == uid {
-				sessions++
-			}
-		}
+		return c.JSON(fiber.Map{
+			"status": "ok", "state_backend": h.cfg.StateBackend,
+			"devices": len(devices), "routes": len(routes),
+			"grants": grants, "sessions": sessions,
+		})
 	}
 
-	eventBacklogs, _ := h.store.CountSessionEventBacklogs(ctx)
+	// Super-admin: return full global stats.
+	devices, _ := h.store.CountDevices(c.Context())
+	grants, _ := h.store.CountShareGrants(c.Context())
+	sessions, _ := h.store.CountSessions(c.Context())
+	routes, _ := h.store.CountIntegrationRoutes(c.Context())
+	eventBacklogs, _ := h.store.CountSessionEventBacklogs(c.Context())
 
 	h.mu.RLock()
 	agents := len(h.agents)

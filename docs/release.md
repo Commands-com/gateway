@@ -2,11 +2,12 @@
 
 ## Pre-release gates
 
-1. `go test ./...` passes locally.
+1. Run `go test -count=1 ./...` with separate disposable databases for `TEST_REDIS_URL` and `TEST_OAUTH_REDIS_URL`. Gateway tests flush their database. Check both memory and Redis cases.
 2. `go vet ./...` passes locally.
 3. `gofmt -w $(find . -name '*.go' -type f)` yields no diffs.
 4. `go mod tidy` yields no `go.mod`/`go.sum` diffs.
-5. CI workflow (`.github/workflows/ci.yml`) is green on the release commit.
+5. Run `node internal/console/check-pq-crypto.mjs` and `node internal/console/check-pq-console.mjs` with Node 24.7+.
+6. CI workflow (`.github/workflows/ci.yml`) is green on the release commit.
 
 ## Contract and compatibility checks
 
@@ -26,11 +27,7 @@
    - `GET /healthz`
    - `GET /readyz`
 3. Verify OAuth flow (`/oauth/authorize` -> `/oauth/token`).
-4. Verify auth/scope policy:
-   - `PUT /gateway/v1/devices/:device_id/identity-key` rejects tokens without `device`.
-   - `POST /gateway/v1/sessions/:session_id/handshake/agent-ack` rejects tokens without `device`.
-   - `/gateway/v1/agent/connect` and `/gateway/v1/integrations/tunnel/connect` reject tokens without `device`.
-   - user-authenticated gateway routes do not require `gateway:share` or `gateway:session`.
+4. Check access with a basic authenticated token. Confirm missing and invalid tokens fail, owners control their devices and grantees can only manage their own sessions with an active grant. Verify the headless grant and route bootstrap are restricted to demo mode.
 5. Verify reconnect behavior:
    - agent websocket replacement on same `device_id`.
    - tunnel websocket replacement on same `device_id`.
@@ -39,6 +36,9 @@
    - encrypted envelope violations are rejected when `REQUIRE_ENCRYPTED_FRAMES=true`.
    - duplicate/replayed `seq` is rejected for both directions.
    - when transport token is enabled, outbound agent frames without valid `transport_token`/`t_seq` are dropped.
+7. Check [v2](./handshake-v2.md) on HTTP and WebSocket, including reconnects, both identity signatures, replay rejection and mixed-version rejection. Verify the console rejects unsupported peers and v1 clients can still use a compatible agent.
+8. Check cancellation, SSE catch-up, usage limits and refresh-token replay revocation. Upgrade all nodes together and plan for a one-time OAuth sign-in.
+9. Confirm the native bind address or Docker network, the proxy header and trusted peers, and the Redis requirement for any configured usage table. Verify rate limits behind the trusted proxy, durable restore and revocation, Redis journal availability, and ordered stream replay after a missed notification. Review the [upgrade notes](../README.md#upgrading-a-self-hosted-gateway).
 
 ## Release notes minimum template
 

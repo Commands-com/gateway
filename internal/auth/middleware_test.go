@@ -53,7 +53,7 @@ func TestRequireUserAcceptsValidToken(t *testing.T) {
 		return c.SendString(p.UID)
 	})
 
-	token := issueToken(t, m, "user1", "u@example.com", []string{"device"})
+	token := issueToken(t, m, "user1", "u@example.com", []string{"profile"})
 	req := httptest.NewRequest("GET", "/test", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, _ := app.Test(req)
@@ -94,7 +94,7 @@ func TestRequireScopesForbidsMissing(t *testing.T) {
 		return c.SendString("ok")
 	})
 
-	token := issueToken(t, m, "user1", "u@example.com", []string{"device"})
+	token := issueToken(t, m, "user1", "u@example.com", []string{"profile"})
 	req := httptest.NewRequest("GET", "/test", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, _ := app.Test(req)
@@ -111,11 +111,11 @@ func TestRequireScopesForbidsMissing(t *testing.T) {
 func TestRequireScopesPassesWithScope(t *testing.T) {
 	m := newTestManager(t)
 	app := fiber.New()
-	app.Get("/test", RequireUser(m), RequireScopes("device"), func(c fiber.Ctx) error {
+	app.Get("/test", RequireUser(m), RequireScopes("admin"), func(c fiber.Ctx) error {
 		return c.SendString("ok")
 	})
 
-	token := issueToken(t, m, "user1", "u@example.com", []string{"device", "gateway:session"})
+	token := issueToken(t, m, "user1", "u@example.com", []string{"admin"})
 	req := httptest.NewRequest("GET", "/test", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, _ := app.Test(req)

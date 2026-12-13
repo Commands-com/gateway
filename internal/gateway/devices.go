@@ -67,6 +67,21 @@ func (h *Handler) PutDeviceIdentityKey(c fiber.Ctx) error {
 	if err := gatewaycrypto.ValidateEd25519PublicKey(publicKey); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid public key"})
 	}
+	if req.PQAlgorithm != nil || req.PQPublicKey != nil {
+		if req.PQAlgorithm == nil || req.PQPublicKey == nil || *req.PQAlgorithm != pqIdentityAlgorithm ||
+			validateCanonicalBase64Size(publicKey, handshakePublicKeyBytes) != nil ||
+			validateCanonicalBase64Size(*req.PQPublicKey, mldsa65PublicKeyBytes) != nil {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid post-quantum identity"})
+		}
+	}
+	setPQIdentity := func(dev *deviceRecord) {
+		// A legacy agent re-registers only its Ed25519 key on reconnect. It must
+		// not delete the PQ identity installed by a newer native runtime.
+		if req.PQAlgorithm != nil {
+			dev.PQIdentityAlgorithm = *req.PQAlgorithm
+			dev.PQIdentityKey = *req.PQPublicKey
+		}
+	}
 	now := time.Now().UTC().Unix()
 	rec, exists, err := h.store.GetDevice(c.Context(), deviceID)
 	if err != nil {
@@ -75,6 +90,7 @@ func (h *Handler) PutDeviceIdentityKey(c fiber.Ctx) error {
 	if exists && !h.ownerMatchesPrincipal(rec.OwnerUID, rec.OwnerEmail, principal.UID, principal.Email) {
 		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "you do not own this device"})
 	}
+
 	displayName := strings.TrimSpace(req.DisplayName)
 
 	if exists {
@@ -88,6 +104,7 @@ func (h *Handler) PutDeviceIdentityKey(c fiber.Ctx) error {
 				dev.DisplayName = displayName
 			}
 			dev.IdentityKey = publicKey
+			setPQIdentity(dev)
 			dev.UpdatedAt = now
 		}); err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to save device"})
@@ -103,9 +120,51 @@ func (h *Handler) PutDeviceIdentityKey(c fiber.Ctx) error {
 		rec.DisplayName = displayName
 	}
 	rec.IdentityKey = publicKey
+	setPQIdentity(&rec)
 	rec.UpdatedAt = now
 
 	// Enforce per-owner device registration limit for new devices.
+	// For Redis-backed stores this is enforced atomically via Lua to
+	// prevent TOCTOU races from concurrent registrations.
+	if limiter, ok := h.store.(interface {
+		SaveDeviceWithOwnerLimit(ctx context.Context, dev deviceRecord, maxDevices int) error
+	}); ok {
+		if err := limiter.SaveDeviceWithOwnerLimit(c.Context(), rec, maxDevicesPerOwner); err != nil {
+			if err.Error() == "device_limit_exceeded" {
+				return c.Status(fiber.StatusTooManyRequests).JSON(fiber.Map{"error": "too many registered devices"})
+			}
+			if err.Error() == "device_already_exists" {
+				// Concurrent registration created the device between our
+				// GetDevice check and the Lua script. Re-fetch and verify
+				// ownership, then update via UpdateDeviceIdentity.
+				rec2, ok2, err2 := h.store.GetDevice(c.Context(), deviceID)
+				if err2 != nil {
+					return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to read device"})
+				}
+				if ok2 && !h.ownerMatchesPrincipal(rec2.OwnerUID, rec2.OwnerEmail, principal.UID, principal.Email) {
+					return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "you do not own this device"})
+				}
+				// Fall through to UpdateDeviceIdentity below.
+				if err := h.store.UpdateDeviceIdentity(c.Context(), deviceID, func(dev *deviceRecord) {
+					dev.OwnerUID = principal.UID
+					dev.OwnerEmail = canonicalEmail(principal.Email)
+					if displayName != "" {
+						dev.DisplayName = displayName
+					}
+					dev.IdentityKey = publicKey
+					setPQIdentity(dev)
+					dev.UpdatedAt = now
+				}); err != nil {
+					return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to save device"})
+				}
+				return c.SendStatus(fiber.StatusNoContent)
+			}
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to save device"})
+		}
+		return c.SendStatus(fiber.StatusNoContent)
+	}
+
+	// Fallback for non-Redis stores: soft limit check (not atomic).
 	ownerDeviceCount, countErr := h.store.CountDevicesByOwner(c.Context(), principal.UID)
 	if countErr != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to count devices"})
@@ -137,21 +196,36 @@ func (h *Handler) GetDeviceEvents(c fiber.Ctx) error {
 	if principal == nil {
 		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "unauthorized"})
 	}
+	lifecycleCtx, finish, admitted := h.beginSSEWork(c.RequestCtx().Conn())
+	if !admitted {
+		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "gateway_shutting_down"})
+	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			finish()
+		}
+	}()
 
 	c.Set(fiber.HeaderContentType, "text/event-stream")
 	c.Set(fiber.HeaderCacheControl, "no-cache")
 	c.Set(fiber.HeaderConnection, "keep-alive")
 	c.Set("X-Accel-Buffering", "no")
 
-	ctx := c.Context()
-	return c.SendStreamWriter(func(w *bufio.Writer) {
+	err := c.SendStreamWriter(func(w *bufio.Writer) {
+		defer finish()
+		select {
+		case <-lifecycleCtx.Done():
+			return
+		default:
+		}
 		if err := writeSSEComment(w, "connected"); err != nil {
 			return
 		}
 
 		// Subscribe to bus device events for cross-node wakeups.
 		busCh := make(chan struct{}, 1)
-		busCtx, busCancel := context.WithCancel(context.Background())
+		busCtx, busCancel := context.WithCancel(lifecycleCtx)
 		defer busCancel()
 		unsubBus, err := h.bus.SubscribeDeviceEvents(busCtx, busCh)
 		if err != nil {
@@ -186,7 +260,7 @@ func (h *Handler) GetDeviceEvents(c fiber.Ctx) error {
 			return nil
 		}
 
-		initial, listErr := h.listVisibleDeviceSummaries(ctx, principal.UID, principal.Email)
+		initial, listErr := h.listVisibleDeviceSummaries(lifecycleCtx, principal.UID, principal.Email)
 		if listErr != nil {
 			return
 		}
@@ -204,6 +278,8 @@ func (h *Handler) GetDeviceEvents(c fiber.Ctx) error {
 			h.mu.RUnlock()
 
 			select {
+			case <-lifecycleCtx.Done():
+				return
 			case <-notify:
 				// Local agent connected or disconnected.
 			case <-busCh:
@@ -215,7 +291,7 @@ func (h *Handler) GetDeviceEvents(c fiber.Ctx) error {
 			if err := writeSSEComment(w, "heartbeat"); err != nil {
 				return
 			}
-			next, listErr := h.listVisibleDeviceSummaries(ctx, principal.UID, principal.Email)
+			next, listErr := h.listVisibleDeviceSummaries(lifecycleCtx, principal.UID, principal.Email)
 			if listErr != nil {
 				return
 			}
@@ -224,6 +300,11 @@ func (h *Handler) GetDeviceEvents(c fiber.Ctx) error {
 			}
 		}
 	})
+	if err != nil {
+		return err
+	}
+	handedOff = true
+	return nil
 }
 
 func (h *Handler) GetDeviceIdentityKey(c fiber.Ctx) error {
@@ -250,11 +331,16 @@ func (h *Handler) GetDeviceIdentityKey(c fiber.Ctx) error {
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "device identity not found"})
 	}
 
-	return c.JSON(fiber.Map{
+	response := fiber.Map{
 		"algorithm":  "ed25519",
 		"public_key": rec.IdentityKey,
 		"updated_at": time.Unix(rec.UpdatedAt, 0).UTC().Format(time.RFC3339),
-	})
+	}
+	if validPQIdentity(rec) {
+		response["pq_algorithm"] = rec.PQIdentityAlgorithm
+		response["pq_public_key"] = rec.PQIdentityKey
+	}
+	return c.JSON(response)
 }
 
 func (h *Handler) canAccessDevice(ctx context.Context, uid, deviceID string) bool {

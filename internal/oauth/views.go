@@ -7,7 +7,7 @@ import (
 )
 
 // commandsLogoSVG is the Commands.com terminal logo (uses currentColor, works on any theme).
-const commandsLogoSVG = `<svg viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg" style="width:36px;height:36px;margin-bottom:12px">
+const commandsLogoSVG = `<svg viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg" style="width:40px;height:40px;margin-bottom:16px">
   <rect x="1" y="1" width="30" height="30" rx="4" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
   <polyline points="9 10 16 16 9 22" stroke="currentColor" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
   <rect x="21" y="8" width="2" height="16" fill="currentColor"><animate attributeName="opacity" values="1;0;1" dur="1s" repeatCount="indefinite"/></rect>
@@ -22,7 +22,7 @@ func renderDemoLogin(req authorizeRequest, gatewayName string) string {
 <style>
 :root { --bg:#0f1117; --surface:#1a1d27; --border:#2e3345; --text:#e1e4ed; --text2:#8b91a5; --accent:#6c8cff; --accent2:#4a6adf; --orange:#f5a623; --radius:8px; }
 *{margin:0;padding:0;box-sizing:border-box}
-body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:var(--bg);color:var(--text);min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:var(--bg);color:var(--text);min-height:100vh;display:flex;align-items:flex-start;justify-content:center;padding:calc(15vh) 20px 20px}
 .card{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:40px;width:100%;max-width:420px;text-align:center}
 h1{font-size:20px;font-weight:600;margin-bottom:4px}
 .subtitle{color:var(--text2);font-size:14px;margin-bottom:28px}
@@ -62,7 +62,7 @@ func renderIDTokenForm(req authorizeRequest, mode, gatewayName string) string {
 <style>
 :root { --bg:#0f1117; --surface:#1a1d27; --border:#2e3345; --text:#e1e4ed; --text2:#8b91a5; --accent:#6c8cff; --accent2:#4a6adf; --radius:8px; }
 *{margin:0;padding:0;box-sizing:border-box}
-body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:var(--bg);color:var(--text);min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:var(--bg);color:var(--text);min-height:100vh;display:flex;align-items:flex-start;justify-content:center;padding:calc(15vh) 20px 20px}
 .card{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:40px;width:100%;max-width:520px;text-align:center}
 h1{font-size:20px;font-weight:600;margin-bottom:4px}
 .subtitle{color:var(--text2);font-size:14px;margin-bottom:28px}
@@ -101,7 +101,7 @@ func renderFirebaseLogin(req authorizeRequest, apiKey, projectID, gatewayName st
 <style>
 :root { --bg:#0f1117; --surface:#1a1d27; --border:#2e3345; --text:#e1e4ed; --text2:#8b91a5; --accent:#6c8cff; --accent2:#4a6adf; --green:#22c55e; --red:#ef4444; --radius:8px; }
 *{margin:0;padding:0;box-sizing:border-box}
-body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:var(--bg);color:var(--text);min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:var(--bg);color:var(--text);min-height:100vh;display:flex;align-items:flex-start;justify-content:center;padding:calc(15vh) 20px 20px}
 .card{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:40px;width:100%;max-width:460px;text-align:center}
 h1{font-size:22px;font-weight:600;margin-bottom:4px}
 .subtitle{color:var(--text2);font-size:14px;margin-bottom:32px}

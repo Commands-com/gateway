@@ -10,6 +10,8 @@ import (
 	"time"
 
 	jwtv5 "github.com/golang-jwt/jwt/v5"
+
+	"oss-commands-gateway/internal/config"
 )
 
 type Claims struct {
@@ -17,6 +19,7 @@ type Claims struct {
 	Name     string `json:"name,omitempty"`
 	Scope    string `json:"scope,omitempty"`
 	AuthMode string `json:"auth_mode,omitempty"`
+	Provider string `json:"auth_provider,omitempty"`
 	jwtv5.RegisteredClaims
 }
 
@@ -26,6 +29,38 @@ type Manager struct {
 	issuer     string
 	audience   string
 	kid        string
+	authMode   string
+	provider   string
+}
+
+// AuthDomain separates grants across gateway and upstream identity changes.
+// No credentials are included. Rotating a signing key alone need not sign out
+// clients that still hold valid refresh tokens from the same identity provider.
+func AuthDomain(cfg *config.Config) string {
+	parts := []string{string(cfg.AuthMode), cfg.PublicBaseURL, cfg.Audience, cfg.OAuthDefaultClientID}
+	switch cfg.AuthMode {
+	case config.AuthModeOIDC:
+		parts = append(parts, cfg.OIDCIssuerURL, cfg.OIDCClientID)
+	case config.AuthModeFirebase:
+		parts = append(parts, cfg.FirebaseProjectID)
+	}
+	digest := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return base64.RawURLEncoding.EncodeToString(digest[:])
+}
+
+// NewGatewayManager enforces the configured authentication source in addition
+// to issuer, audience, signature and time checks. Legacy production JWTs have
+// no provider provenance and must be replaced by a fresh login.
+func NewGatewayManager(cfg *config.Config) (*Manager, error) {
+	m, err := NewManager(cfg.JWTSigningKey, cfg.PublicBaseURL, cfg.Audience)
+	if err != nil {
+		return nil, err
+	}
+	m.authMode = string(cfg.AuthMode)
+	if cfg.AuthMode != config.AuthModeDemo {
+		m.provider = AuthDomain(cfg)
+	}
+	return m, nil
 }
 
 func NewManager(signingSecret, issuer, audience string) (*Manager, error) {
@@ -66,6 +101,7 @@ func (m *Manager) IssueAccessToken(subject, email, name string, scopes []string,
 		Name:     strings.TrimSpace(name),
 		Scope:    strings.Join(scopes, " "),
 		AuthMode: authMode,
+		Provider: m.provider,
 		RegisteredClaims: jwtv5.RegisteredClaims{
 			Subject:   subject,
 			Issuer:    m.issuer,
@@ -97,6 +133,9 @@ func (m *Manager) ParseAccessToken(raw string) (*Claims, error) {
 	)
 	if err != nil {
 		return nil, err
+	}
+	if m.authMode != "" && (claims.AuthMode != m.authMode || claims.Provider != m.provider) {
+		return nil, fmt.Errorf("authentication provider changed")
 	}
 	return claims, nil
 }

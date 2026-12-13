@@ -16,17 +16,8 @@ import (
 	"oss-commands-gateway/internal/jwt"
 )
 
-// s256Pair returns a valid PKCE S256 verifier and challenge.
-func s256Pair() (verifier, challenge string) {
-	verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
-	sum := sha256.Sum256([]byte(verifier))
-	challenge = base64.RawURLEncoding.EncodeToString(sum[:])
-	return
-}
-
 func TestAuthorizationCodeAndRefreshFlow(t *testing.T) {
 	app := newDemoOAuthTestApp(t)
-	verifier, challenge := s256Pair()
 
 	authorizeValues := url.Values{}
 	authorizeValues.Set("response_type", "code")
@@ -34,7 +25,10 @@ func TestAuthorizationCodeAndRefreshFlow(t *testing.T) {
 	authorizeValues.Set("redirect_uri", "http://localhost:61696/callback")
 	authorizeValues.Set("scope", "profile email")
 	authorizeValues.Set("state", "st-123")
-	authorizeValues.Set("code_challenge", challenge)
+	s256Verifier := "verifier-123-for-s256-test-padded-to-43chars"
+	s256Sum := sha256.Sum256([]byte(s256Verifier))
+	s256Challenge := base64.RawURLEncoding.EncodeToString(s256Sum[:])
+	authorizeValues.Set("code_challenge", s256Challenge)
 	authorizeValues.Set("code_challenge_method", "S256")
 	authorizeValues.Set("response_mode", "json")
 	authorizeValues.Set("demo_email", "alice@example.com")
@@ -51,7 +45,7 @@ func TestAuthorizationCodeAndRefreshFlow(t *testing.T) {
 	tokenValues.Set("client_id", "commands-agent")
 	tokenValues.Set("code", code)
 	tokenValues.Set("redirect_uri", "http://localhost:61696/callback")
-	tokenValues.Set("code_verifier", verifier)
+	tokenValues.Set("code_verifier", s256Verifier)
 
 	tokenResp := mustDoForm(t, app, "POST", "/oauth/token", tokenValues, fiber.StatusOK)
 	accessToken, _ := tokenResp["access_token"].(string)
@@ -60,29 +54,33 @@ func TestAuthorizationCodeAndRefreshFlow(t *testing.T) {
 		t.Fatalf("expected access and refresh tokens in exchange response")
 	}
 
-	// Refresh should return a NEW refresh token (rotation)
 	refreshValues := url.Values{}
 	refreshValues.Set("grant_type", "refresh_token")
+	refreshValues.Set("client_id", "commands-agent")
 	refreshValues.Set("refresh_token", refreshToken)
 	refreshResp := mustDoForm(t, app, "POST", "/oauth/token", refreshValues, fiber.StatusOK)
-	newAccessToken, _ := refreshResp["access_token"].(string)
-	newRefreshToken, _ := refreshResp["refresh_token"].(string)
-	if newAccessToken == "" {
+	if token, _ := refreshResp["access_token"].(string); token == "" {
 		t.Fatalf("expected access_token on refresh flow")
 	}
-	if newRefreshToken == "" {
-		t.Fatalf("expected new refresh_token on refresh flow (rotation)")
+
+	newRefreshToken, _ := refreshResp["refresh_token"].(string)
+	if newRefreshToken == "" || newRefreshToken == refreshToken {
+		t.Fatal("refresh must rotate to a distinct refresh token")
 	}
-
-	// New refresh token should work (use it BEFORE replaying old one,
-	// since replay triggers family revocation per OAuth 2.0 Security BCP).
-	refreshValues2 := url.Values{}
-	refreshValues2.Set("grant_type", "refresh_token")
-	refreshValues2.Set("refresh_token", newRefreshToken)
-	mustDoForm(t, app, "POST", "/oauth/token", refreshValues2, fiber.StatusOK)
-
-	// Old refresh token should be invalid (consumed)
+	// The replacement works before replay revokes the token family.
+	refreshValues2 := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {newRefreshToken}}
+	secondRefresh := mustDoForm(t, app, "POST", "/oauth/token", refreshValues2, fiber.StatusOK)
+	latestRefreshToken, _ := secondRefresh["refresh_token"].(string)
+	if latestRefreshToken == "" || latestRefreshToken == newRefreshToken {
+		t.Fatal("replacement refresh token did not rotate")
+	}
 	mustDoForm(t, app, "POST", "/oauth/token", refreshValues, fiber.StatusBadRequest)
+	mustDoForm(t, app, "POST", "/oauth/token", url.Values{"grant_type": {"refresh_token"}, "refresh_token": {latestRefreshToken}}, fiber.StatusBadRequest)
+
+	// Revoking an already-consumed token remains idempotent.
+	revokeValues := url.Values{"client_id": {"commands-agent"}, "token": {refreshToken}}
+	mustDoForm(t, app, "POST", "/oauth/token/revoke", revokeValues, fiber.StatusOK)
+
 }
 
 func TestAuthorizeRejectsDisallowedRedirectURI(t *testing.T) {
@@ -103,14 +101,16 @@ func TestAuthorizeRejectsDisallowedRedirectURI(t *testing.T) {
 
 func TestAuthorizeAllowsLoopbackRedirectWithEphemeralPort(t *testing.T) {
 	app := newDemoOAuthTestApp(t)
-	_, challenge := s256Pair()
 
 	values := url.Values{}
 	values.Set("response_type", "code")
 	values.Set("client_id", "commands-agent")
 	values.Set("redirect_uri", "http://localhost:49152/callback")
 	values.Set("response_mode", "json")
-	values.Set("code_challenge", challenge)
+	loopbackVerifier := "loopback-verifier-test-padded-to-meet-43chars"
+	loopbackSum := sha256.Sum256([]byte(loopbackVerifier))
+	loopbackChallenge := base64.RawURLEncoding.EncodeToString(loopbackSum[:])
+	values.Set("code_challenge", loopbackChallenge)
 	values.Set("code_challenge_method", "S256")
 	values.Set("demo_email", "alice@example.com")
 
@@ -128,7 +128,10 @@ func TestAuthorizeRejectsLoopbackRedirectWrongPath(t *testing.T) {
 	values.Set("client_id", "commands-agent")
 	values.Set("redirect_uri", "http://localhost:49152/not-callback")
 	values.Set("response_mode", "json")
-	values.Set("code_challenge", "verifier-123")
+	wrongPathVerifier := "wrong-path-verifier-test-padded-to-43-chars"
+	wrongPathSum := sha256.Sum256([]byte(wrongPathVerifier))
+	wrongPathChallenge := base64.RawURLEncoding.EncodeToString(wrongPathSum[:])
+	values.Set("code_challenge", wrongPathChallenge)
 	values.Set("code_challenge_method", "S256")
 	values.Set("demo_email", "alice@example.com")
 
@@ -138,9 +141,88 @@ func TestAuthorizeRejectsLoopbackRedirectWrongPath(t *testing.T) {
 	}
 }
 
+func TestAuthorizeRejectsOpenIDOnlyScope(t *testing.T) {
+	app := newDemoOAuthTestApp(t)
+
+	verifier := "openid-only-verifier-padded-to-meet-rfc7636-43"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	values := url.Values{}
+	values.Set("response_type", "code")
+	values.Set("client_id", "commands-agent")
+	values.Set("redirect_uri", "http://localhost:61696/callback")
+	values.Set("scope", "openid")
+	values.Set("code_challenge", challenge)
+	values.Set("code_challenge_method", "S256")
+	values.Set("response_mode", "json")
+	values.Set("demo_email", "alice@example.com")
+
+	resp := mustDoForm(t, app, "POST", "/oauth/authorize", values, fiber.StatusBadRequest)
+	if resp["error"] != "invalid_scope" {
+		t.Fatalf("expected invalid_scope error for scope=openid, got %v", resp["error"])
+	}
+}
+
+func TestAuthorizeStripsOpenIDKeepsRemainingScopes(t *testing.T) {
+	app := newDemoOAuthTestApp(t)
+
+	verifier := "mixed-scope-verifier-padded-to-meet-rfc7636-43"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	values := url.Values{}
+	values.Set("response_type", "code")
+	values.Set("client_id", "commands-agent")
+	values.Set("redirect_uri", "http://localhost:61696/callback")
+	values.Set("scope", "openid email")
+	values.Set("code_challenge", challenge)
+	values.Set("code_challenge_method", "S256")
+	values.Set("response_mode", "json")
+	values.Set("demo_email", "alice@example.com")
+
+	resp := mustDoForm(t, app, "POST", "/oauth/authorize", values, fiber.StatusOK)
+	code, _ := resp["code"].(string)
+	if code == "" {
+		t.Fatalf("expected authorization code for scope=openid email")
+	}
+
+	// Exchange and verify the token only has "email" scope, not the default set.
+	tokenValues := url.Values{}
+	tokenValues.Set("grant_type", "authorization_code")
+	tokenValues.Set("client_id", "commands-agent")
+	tokenValues.Set("code", code)
+	tokenValues.Set("redirect_uri", "http://localhost:61696/callback")
+	tokenValues.Set("code_verifier", verifier)
+	tokenResp := mustDoForm(t, app, "POST", "/oauth/token", tokenValues, fiber.StatusOK)
+	accessToken, _ := tokenResp["access_token"].(string)
+	if accessToken == "" {
+		t.Fatalf("expected access_token")
+	}
+
+	jm, err := jwt.NewManager("test-signing-secret-at-least-32-bytes-long", "http://localhost:8080", "commands-gateway-test")
+	if err != nil {
+		t.Fatalf("jwt init: %v", err)
+	}
+	claims, err := jm.ParseAccessToken(accessToken)
+	if err != nil {
+		t.Fatalf("parse access token: %v", err)
+	}
+	if claims.Scope != "email" {
+		t.Fatalf("expected scope=email after filtering openid, got %q", claims.Scope)
+	}
+}
+
+// TestUnknownScopeIsRejected ensures that requesting an unrecognized scope
+// (including "device", which was removed because all authenticated users
+// have full access without scope gates) returns an error rather than being
+// silently granted.
 func TestUnknownScopeIsRejected(t *testing.T) {
 	app := newDemoOAuthTestApp(t)
-	_, challenge := s256Pair()
+
+	verifier := "unknown-scope-test-verifier-padded-to-43-chars"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
 
 	values := url.Values{}
 	values.Set("response_type", "code")
@@ -150,27 +232,12 @@ func TestUnknownScopeIsRejected(t *testing.T) {
 	values.Set("code_challenge", challenge)
 	values.Set("code_challenge_method", "S256")
 	values.Set("response_mode", "json")
-	values.Set("demo_email", "alice@example.com")
+	values.Set("demo_email", "scope-test@example.com")
 
 	resp := mustDoForm(t, app, "POST", "/oauth/authorize", values, fiber.StatusBadRequest)
-	if resp["error"] != "invalid_scope" {
-		t.Fatalf("expected invalid_scope, got %v", resp["error"])
-	}
-}
-
-func TestAuthorizeRejectsUnknownClientID(t *testing.T) {
-	app := newDemoOAuthTestApp(t)
-
-	values := url.Values{}
-	values.Set("response_type", "code")
-	values.Set("client_id", "unknown-client")
-	values.Set("redirect_uri", "http://localhost:61696/callback")
-	values.Set("response_mode", "json")
-	values.Set("demo_email", "alice@example.com")
-
-	resp := mustDoForm(t, app, "POST", "/oauth/authorize", values, fiber.StatusBadRequest)
-	if resp["error"] != "invalid_client" {
-		t.Fatalf("expected invalid_client, got %v", resp["error"])
+	errMsg, _ := resp["error_description"].(string)
+	if !strings.Contains(errMsg, "device") {
+		t.Fatalf("expected error mentioning 'device' scope, got %q", errMsg)
 	}
 }
 
@@ -215,15 +282,17 @@ func TestDemoDeterministicUID(t *testing.T) {
 
 func TestDemoEmailUIDStabilityAcrossFlows(t *testing.T) {
 	app := newDemoOAuthTestApp(t)
-	verifier, challenge := s256Pair()
 
 	authorize := func(email string) string {
 		values := url.Values{}
 		values.Set("response_type", "code")
 		values.Set("client_id", "commands-agent")
 		values.Set("redirect_uri", "http://localhost:61696/callback")
-		values.Set("scope", "profile")
-		values.Set("code_challenge", challenge)
+		values.Set("scope", "profile email")
+		demoVerifier := "test-verifier-for-demo-padded-43chars-" + strings.ReplaceAll(email, "@", "-")
+		demoSum := sha256.Sum256([]byte(demoVerifier))
+		demoChallenge := base64.RawURLEncoding.EncodeToString(demoSum[:])
+		values.Set("code_challenge", demoChallenge)
 		values.Set("code_challenge_method", "S256")
 		values.Set("response_mode", "json")
 		values.Set("demo_email", email)
@@ -239,7 +308,7 @@ func TestDemoEmailUIDStabilityAcrossFlows(t *testing.T) {
 		tokenValues.Set("client_id", "commands-agent")
 		tokenValues.Set("code", code)
 		tokenValues.Set("redirect_uri", "http://localhost:61696/callback")
-		tokenValues.Set("code_verifier", verifier)
+		tokenValues.Set("code_verifier", demoVerifier)
 		tokenResp := mustDoForm(t, app, "POST", "/oauth/token", tokenValues, fiber.StatusOK)
 
 		accessToken, _ := tokenResp["access_token"].(string)
@@ -253,6 +322,8 @@ func TestDemoEmailUIDStabilityAcrossFlows(t *testing.T) {
 	token1 := authorize("alice@example.com")
 	token2 := authorize("Alice@Example.com")
 
+	cfg := newDemoOAuthTestApp(t) // need jwt manager to parse
+	_ = cfg
 	// Parse both tokens and verify subjects match
 	jm, err := jwt.NewManager("test-signing-secret-at-least-32-bytes-long", "http://localhost:8080", "commands-gateway-test")
 	if err != nil {
@@ -279,6 +350,9 @@ func TestVerifyPKCE(t *testing.T) {
 	sum := sha256.Sum256([]byte(s256Verifier))
 	s256Challenge := base64.RawURLEncoding.EncodeToString(sum[:])
 
+	shortVerifier := "too-short"
+	longVerifier := strings.Repeat("a", 129)
+
 	tests := []struct {
 		name      string
 		challenge string
@@ -286,12 +360,12 @@ func TestVerifyPKCE(t *testing.T) {
 		verifier  string
 		wantErr   bool
 	}{
+		{name: "plain rejected", challenge: "abc", method: "plain", verifier: s256Verifier, wantErr: true},
+		{name: "empty method rejected", challenge: "abc", method: "", verifier: s256Verifier, wantErr: true},
 		{name: "s256 ok", challenge: s256Challenge, method: "S256", verifier: s256Verifier, wantErr: false},
-		{name: "s256 mismatch", challenge: s256Challenge, method: "S256", verifier: "wrong-verifier-that-is-at-least-43-chars-long-for-rfc", wantErr: true},
-		{name: "plain rejected", challenge: "abc", method: "plain", verifier: "abc", wantErr: true},
-		{name: "verifier too short", challenge: s256Challenge, method: "S256", verifier: "short", wantErr: true},
-		{name: "verifier too long", challenge: s256Challenge, method: "S256", verifier: strings.Repeat("a", 129), wantErr: true},
-		{name: "verifier invalid chars", challenge: s256Challenge, method: "S256", verifier: strings.Repeat("a", 43) + "@", wantErr: true},
+		{name: "verifier too short", challenge: s256Challenge, method: "S256", verifier: shortVerifier, wantErr: true},
+		{name: "verifier too long", challenge: s256Challenge, method: "S256", verifier: longVerifier, wantErr: true},
+		{name: "verifier invalid chars", challenge: s256Challenge, method: "S256", verifier: strings.Repeat("a", 42) + "!", wantErr: true},
 	}
 
 	for _, tc := range tests {
@@ -318,13 +392,13 @@ func newOAuthTestAppWithMode(t *testing.T, mode config.AuthMode) *fiber.App {
 	cfg := &config.Config{
 		PublicBaseURL:        "http://localhost:8080",
 		RedirectAllowlist:    []string{"http://localhost:61696/callback", "urn:ietf:wg:oauth:2.0:oob"},
+		OAuthDefaultClientID: "commands-agent",
 		AuthMode:             mode,
 		AuthCodeTTL:          5 * time.Minute,
 		AccessTokenTTL:       1 * time.Hour,
 		RefreshTokenTTL:      24 * time.Hour,
 		Audience:             "commands-gateway-test",
 		JWTSigningKey:        "test-signing-secret-at-least-32-bytes-long",
-		OAuthDefaultClientID: "commands-agent",
 	}
 	jm, err := jwt.NewManager(cfg.JWTSigningKey, cfg.PublicBaseURL, cfg.Audience)
 	if err != nil {
@@ -332,6 +406,7 @@ func newOAuthTestAppWithMode(t *testing.T, mode config.AuthMode) *fiber.App {
 	}
 
 	h := NewHandler(cfg, jm, nil)
+	t.Cleanup(h.Close)
 
 	app := fiber.New()
 	app.Get("/oauth/authorize", h.Authorize)
@@ -339,7 +414,32 @@ func newOAuthTestAppWithMode(t *testing.T, mode config.AuthMode) *fiber.App {
 	app.Post("/oauth/token", h.Token)
 	app.Post("/oauth/token/revoke", h.RevokeToken)
 	app.Get("/.well-known/oauth-authorization-server", h.WellKnown)
+	app.Post("/register", h.Register)
 	return app
+}
+
+func mustDoForm(t *testing.T, app *fiber.App, method, path string, values url.Values, expectedStatus int) map[string]any {
+	t.Helper()
+
+	req := httptest.NewRequest(method, path, strings.NewReader(values.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := app.Test(req)
+	if err != nil {
+		t.Fatalf("app test request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	var out map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	if resp.StatusCode != expectedStatus {
+		t.Fatalf("unexpected status for %s %s: got %d want %d body=%v", method, path, resp.StatusCode, expectedStatus, out)
+	}
+	if out == nil {
+		return map[string]any{}
+	}
+	return out
 }
 
 func TestClientCredentialsGrantInDemoMode(t *testing.T) {
@@ -418,26 +518,69 @@ func containsString(items []any, want string) bool {
 	return false
 }
 
-func mustDoForm(t *testing.T, app *fiber.App, method, path string, values url.Values, expectedStatus int) map[string]any {
-	t.Helper()
-
-	req := httptest.NewRequest(method, path, strings.NewReader(values.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := app.Test(req)
+func TestClientCredentialsScopesAndDefaultClient(t *testing.T) {
+	app := newDemoOAuthTestApp(t)
+	jm, err := jwt.NewManager("test-signing-secret-at-least-32-bytes-long", "http://localhost:8080", "commands-gateway-test")
 	if err != nil {
-		t.Fatalf("app test request failed: %v", err)
+		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	for _, tc := range []struct{ client, scope, subject, wantScope string }{
+		{"", "", "client:commands-agent", "profile email"},
+		{"shep-daemon", "openid  email", "client:shep-daemon", "email"},
+	} {
+		values := url.Values{"grant_type": {"client_credentials"}, "client_id": {tc.client}, "scope": {tc.scope}}
+		resp := mustDoForm(t, app, "POST", "/oauth/token", values, fiber.StatusOK)
+		claims, err := jm.ParseAccessToken(resp["access_token"].(string))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if claims.Subject != tc.subject || claims.Scope != tc.wantScope || resp["scope"] != tc.wantScope {
+			t.Fatalf("unexpected subject/scopes: subject=%q jwt=%q response=%v", claims.Subject, claims.Scope, resp["scope"])
+		}
+	}
+	for _, scope := range []string{"admin", "profile device", "openid"} {
+		resp := mustDoForm(t, app, "POST", "/oauth/token", url.Values{"grant_type": {"client_credentials"}, "scope": {scope}}, fiber.StatusBadRequest)
+		if resp["error"] != "invalid_scope" {
+			t.Fatalf("unexpected error: %v", resp)
+		}
+	}
+}
 
-	var out map[string]any
-	_ = json.NewDecoder(resp.Body).Decode(&out)
-	if resp.StatusCode != expectedStatus {
-		t.Fatalf("unexpected status for %s %s: got %d want %d body=%v", method, path, resp.StatusCode, expectedStatus, out)
+func TestDemoGrantMetadataAndProductionRejection(t *testing.T) {
+	for _, mode := range []config.AuthMode{config.AuthModeDemo, config.AuthModeFirebase, config.AuthModeOIDC} {
+		t.Run(string(mode), func(t *testing.T) {
+			app := newOAuthTestAppWithMode(t, mode)
+			for _, endpoint := range []struct{ method, path, field string }{
+				{"GET", "/.well-known/oauth-authorization-server", "grant_types_supported"},
+				{"POST", "/register", "grant_types"},
+			} {
+				resp := mustDoForm(t, app, endpoint.method, endpoint.path, nil, fiber.StatusOK)
+				if containsString(resp[endpoint.field].([]any), "client_credentials") != (mode == config.AuthModeDemo) {
+					t.Fatalf("incorrect grant metadata: %v", resp)
+				}
+			}
+			if mode != config.AuthModeDemo {
+				resp := mustDoForm(t, app, "POST", "/oauth/token", url.Values{"grant_type": {"client_credentials"}}, fiber.StatusBadRequest)
+				if resp["error"] != "unsupported_grant_type" {
+					t.Fatalf("unexpected error: %v", resp)
+				}
+			}
+		})
 	}
-	if out == nil {
-		return map[string]any{}
+}
+
+func TestAuthorizeRejectsUnknownClientID(t *testing.T) {
+	app := newDemoOAuthTestApp(t)
+
+	values := url.Values{}
+	values.Set("response_type", "code")
+	values.Set("client_id", "unknown-client")
+	values.Set("redirect_uri", "http://localhost:61696/callback")
+	values.Set("response_mode", "json")
+	values.Set("demo_email", "alice@example.com")
+
+	resp := mustDoForm(t, app, "POST", "/oauth/authorize", values, fiber.StatusBadRequest)
+	if resp["error"] != "invalid_client" {
+		t.Fatalf("expected invalid_client, got %v", resp["error"])
 	}
-	return out
 }

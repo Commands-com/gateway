@@ -3,7 +3,7 @@ info:
   title: OSS Commands Gateway API
   version: 0.2.0
   description: |
-    Contract for the OSS memory-backed gateway.
+    Contract for the OSS gateway with in-memory or Redis state.
     WebSocket endpoints are described with HTTP upgrade semantics and vendor extensions.
 servers:
   - url: https://{gateway_host}
@@ -32,6 +32,12 @@ components:
           enum: [ed25519]
         public_key:
           type: string
+        pq_algorithm:
+          type: string
+          enum: [ml-dsa-65]
+        pq_public_key:
+          type: string
+          description: Canonical base64 of the raw 1952-byte ML-DSA-65 public key.
         updated_at:
           type: string
           format: date-time
@@ -118,12 +124,15 @@ paths:
       summary: Revoke refresh token
       security: []
       responses:
+        '500':
+          description: Revocation could not be confirmed. Retry the request.
         '200':
           description: Revoked
 
   /gateway/v1/health:
     get:
       summary: Gateway subsystem health
+      security: []
       responses:
         '200':
           description: OK
@@ -183,6 +192,37 @@ paths:
         '401':
           description: Unauthorized
 
+  /gateway/v1/usage:
+    get:
+      summary: Fetch current usage and entitlement snapshot
+      description: Requires authenticated user token.
+      responses:
+        '200':
+          description: Usage snapshot
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  period: { type: string, enum: [today] }
+                  day: { type: string, example: "2026-03-06" }
+                  messagesToday: { type: integer }
+                  messagesUsed: { type: integer }
+                  totalMessages: { type: integer }
+                  devicesActive: { type: integer }
+                  totalDevices: { type: integer }
+                  updated_at:
+                    type: string
+                    format: date-time
+                  tier: { type: string }
+                  subscription: { type: string }
+                  daily_limit: { type: integer }
+                  is_super_admin: { type: boolean }
+                  entitlement_source: { type: string }
+                  enforcement_enabled: { type: boolean }
+        '401':
+          description: Unauthorized
+
   /gateway/v1/devices/{device_id}/identity-key:
     put:
       summary: Register or update device identity key
@@ -206,13 +246,20 @@ paths:
                   default: ed25519
                 public_key:
                   type: string
+                pq_algorithm:
+                  type: string
+                  enum: [ml-dsa-65]
+                  description: Supply together with pq_public_key; omission preserves a registered PQ identity.
+                pq_public_key:
+                  type: string
+                  description: Canonical base64 of the raw 1952-byte ML-DSA-65 public key.
                 display_name:
                   type: string
       responses:
         '204':
           description: Device identity updated
         '403':
-          description: Insufficient scope
+          description: Device belongs to a different user
     get:
       summary: Fetch device identity key
       description: Requires authenticated user token.
@@ -244,6 +291,8 @@ paths:
                 deviceId: { type: string }
                 email: { type: string }
       responses:
+        '503':
+          description: Persistence could not be confirmed. Check the current state before retrying.
         '201':
           description: Invite created
   /gateway/v1/shares/invites/accept:
@@ -261,6 +310,8 @@ paths:
                 token: { type: string }
                 deviceId: { type: string }
       responses:
+        '503':
+          description: Persistence could not be confirmed. Check the current state before retrying.
         '200':
           description: Invite accepted
   /gateway/v1/shares/devices/{device_id}/grants:
@@ -285,6 +336,8 @@ paths:
           required: true
           schema: { type: string }
       responses:
+        '503':
+          description: Removal could not be confirmed. Retry the request.
         '200':
           description: Grant revoked
   /gateway/v1/shares/grants/{grant_id}/leave:
@@ -297,6 +350,8 @@ paths:
           required: true
           schema: { type: string }
       responses:
+        '503':
+          description: Removal could not be confirmed. Retry the request.
         '200':
           description: Grant left
 
@@ -306,6 +361,9 @@ paths:
       description: |
         Requires authenticated user token.
         Creates or reuses a secure handshake and forwards `session.handshake.request` to the connected agent.
+        Omitted protocol_version is v1; v2 requires crypto_suite mlkem768-mldsa65-ed25519-aes256gcm-v2
+        and a registered paired PQ identity. Versions/suites cannot change on retry.
+        All binary fields use canonical padded base64. V2 uses a raw 1184-byte ML-KEM public key; v1 uses X25519 (32 bytes).
       parameters:
         - in: path
           name: session_id
@@ -318,15 +376,30 @@ paths:
             schema:
               type: object
               required: [device_id, handshake_id, client_ephemeral_public_key, client_session_nonce]
+              oneOf:
+                - properties:
+                    protocol_version: { type: integer, const: 1 }
+                  not:
+                    required: [crypto_suite]
+                - required: [protocol_version, crypto_suite]
+                  properties:
+                    protocol_version: { type: integer, const: 2 }
               properties:
                 device_id: { type: string }
                 handshake_id: { type: string }
                 conversation_id: { type: string }
+                client_instance_id:
+                  type: string
+                  pattern: '^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,95}$'
+                protocol_version: { type: integer, enum: [1, 2], default: 1 }
+                crypto_suite: { type: string, enum: [mlkem768-mldsa65-ed25519-aes256gcm-v2] }
                 client_ephemeral_public_key: { type: string }
-                client_session_nonce: { type: string }
+                client_session_nonce: { type: string, description: Canonical base64 of 16 bytes. }
       responses:
         '202':
-          description: Handshake accepted
+          description: |
+            Handshake accepted. If the agent has already acknowledged, this
+            includes the signed acknowledgment returned by the handshake GET.
   /gateway/v1/sessions/{session_id}/handshake/{handshake_id}:
     get:
       summary: Retrieve handshake state
@@ -348,7 +421,10 @@ paths:
       summary: Agent acknowledgment for handshake
       description: |
         Requires authentication.
-        Verifies transcript hash and agent identity signature before promoting handshake to `agent_acknowledged`.
+        Verifies transcript hash and Ed25519 identity signature before promoting handshake to `agent_acknowledged`.
+        V2 also validates the ML-DSA-65 signature encoding/length; clients MUST verify it cryptographically.
+        The v2 transcript is SHA-512 (64 bytes); v1 remains SHA-256 (32 bytes).
+        V2 must omit agent_ephemeral_public_key entirely. The WebSocket ACK uses the same contract.
       parameters:
         - in: path
           name: session_id
@@ -360,10 +436,28 @@ paths:
           application/json:
             schema:
               type: object
-              required: [device_id, handshake_id, agent_ephemeral_public_key, agent_identity_signature, transcript_hash]
+              required: [device_id, handshake_id, agent_identity_signature, transcript_hash]
+              oneOf:
+                - required: [agent_ephemeral_public_key]
+                  properties:
+                    protocol_version: { type: integer, enum: [1] }
+                  not:
+                    anyOf:
+                      - required: [crypto_suite]
+                      - required: [agent_kem_ciphertext]
+                      - required: [agent_pq_identity_signature]
+                - required: [protocol_version, crypto_suite, agent_kem_ciphertext, agent_pq_identity_signature]
+                  properties:
+                    protocol_version: { type: integer, enum: [2] }
+                  not:
+                    required: [agent_ephemeral_public_key]
               properties:
                 device_id: { type: string }
                 handshake_id: { type: string }
+                protocol_version: { type: integer, enum: [1, 2] }
+                crypto_suite: { type: string, enum: [mlkem768-mldsa65-ed25519-aes256gcm-v2] }
+                agent_kem_ciphertext: { type: string, description: Canonical base64 of 1088 bytes. }
+                agent_pq_identity_signature: { type: string, description: Canonical base64 of 3309 bytes. }
                 agent_ephemeral_public_key: { type: string }
                 agent_identity_signature: { type: string }
                 transcript_hash: { type: string }
@@ -395,6 +489,7 @@ paths:
               required: [encrypted, ciphertext, nonce, tag, seq]
               properties:
                 type: { type: string, example: session.message }
+                message_kind: { type: string, enum: [prompt, control, attachment], default: prompt }
                 message_id: { type: string }
                 handshake_id: { type: string }
                 conversation_id: { type: string }
@@ -406,6 +501,26 @@ paths:
       responses:
         '202':
           description: Accepted
+  /gateway/v1/sessions/{session_id}/cancel:
+    post:
+      summary: Cancel a session and request cancellation on the agent
+      description: |
+        Owners and authorized requesters can cancel at any handshake stage.
+        Cancellation is terminal. Existing event streams have a grace period
+        to observe session.cancelled. A missing session is a successful no-op.
+      parameters:
+        - in: path
+          name: session_id
+          required: true
+          schema: { type: string }
+      responses:
+        '202':
+          description: Cancelled or already gone
+        '403':
+          description: Forbidden
+        '503':
+          description: Cancellation could not be persisted. Retry the request.
+
   /gateway/v1/sessions/{session_id}/events:
     get:
       summary: Stream session events (SSE)
@@ -431,13 +546,24 @@ paths:
         frame_types:
           - gateway.connected
           - transport.init
+          - transport.renew
           - session.handshake.request
           - session.handshake.ack
+          - session.cancel
+          - session.cancelled
           - session.message
           - session.progress
           - session.result
           - session.error
           - heartbeat
+        transport_token_lifecycle: |
+          On connect the server sends a `transport.init` frame containing the
+          initial `transport_token` and its `expires_in` (seconds).  Before the
+          token expires the server proactively sends a `transport.renew` frame
+          with a fresh `transport_token` and `expires_in`.  Renewal occurs at
+          roughly half the token TTL.  Agents MUST replace their cached token
+          with the value from the most recent `transport.renew` frame and use
+          it for all subsequent outgoing frames (`transport_token` + `t_seq`).
         security:
           outgoing_agent_frames_require:
             - transport_token
@@ -446,7 +572,9 @@ paths:
   /gateway/v1/integrations/routes:
     post:
       summary: Create integration route
-      description: Requires authenticated user token.
+      description: |
+        Requires an authenticated user token. In demo mode only, an unknown
+        device ID can be registered to the caller subject to device limits.
       requestBody:
         required: true
         content:
@@ -464,6 +592,8 @@ paths:
                 token_max_age_days: { type: integer }
                 interface_id: { type: string }
       responses:
+        '503':
+          description: Persistence could not be confirmed. Check the current state before retrying.
         '201':
           description: Created
           content:
@@ -494,6 +624,8 @@ paths:
           required: true
           schema: { type: string }
       responses:
+        '503':
+          description: Persistence could not be confirmed. Check the current state before retrying.
         '200':
           description: Updated
     delete:
@@ -505,6 +637,8 @@ paths:
           required: true
           schema: { type: string }
       responses:
+        '503':
+          description: Removal could not be confirmed. Retry the request.
         '200':
           description: Revoked
 
@@ -518,6 +652,8 @@ paths:
           required: true
           schema: { type: string }
       responses:
+        '503':
+          description: Persistence could not be confirmed. Check the current state before retrying.
         '200':
           description: Rotated
 

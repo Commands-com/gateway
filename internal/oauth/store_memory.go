@@ -10,50 +10,50 @@ import (
 const oauthSweepInterval = 5 * time.Minute
 
 type authorizationCodeRecord struct {
-	ClientID            string
-	RedirectURI         string
-	Scope               string
-	State               string
-	Subject             string
-	Email               string
-	DisplayName         string
-	CodeChallenge       string
-	CodeChallengeMethod string
-	ExpiresAt           int64
+	ClientID            string `json:"client_id"`
+	RedirectURI         string `json:"redirect_uri"`
+	Scope               string `json:"scope"`
+	State               string `json:"state"`
+	Subject             string `json:"subject"`
+	Email               string `json:"email"`
+	DisplayName         string `json:"display_name"`
+	CodeChallenge       string `json:"code_challenge"`
+	CodeChallengeMethod string `json:"code_challenge_method"`
+	ExpiresAt           int64  `json:"expires_at"`
 }
 
 type refreshTokenRecord struct {
-	ClientID    string
-	Subject     string
-	Email       string
-	DisplayName string
-	Scope       string
-	ExpiresAt   int64
-	FamilyID    string
+	ActiveHash  string `json:"active_hash"`
+	ClientID    string `json:"client_id"`
+	Subject     string `json:"subject"`
+	Email       string `json:"email"`
+	DisplayName string `json:"display_name"`
+	Scope       string `json:"scope"`
+	ExpiresAt   int64  `json:"expires_at"`
+	FamilyID    string `json:"family_id,omitempty"`
 }
 
-// consumedTokenTombstone records the family ID and expiry of a consumed
-// refresh token so that post-consumption replay can still trigger family
-// revocation.
-type consumedTokenTombstone struct {
+// A reference survives rotation so that reuse of an old token revokes the
+// family. Only the hash in the family record can authorize an exchange.
+type refreshReference struct {
 	FamilyID  string
 	ExpiresAt int64
 }
 
 type memoryStore struct {
-	mu             sync.Mutex
-	authCodes      map[string]authorizationCodeRecord
-	refreshToken   map[string]refreshTokenRecord
-	consumedTokens map[string]consumedTokenTombstone // tokenHash → tombstone
-	done           chan struct{}
+	mu         sync.Mutex
+	authCodes  map[string]authorizationCodeRecord
+	families   map[string]refreshTokenRecord
+	references map[string]refreshReference
+	done       chan struct{}
 }
 
 func newMemoryStore() *memoryStore {
 	s := &memoryStore{
-		authCodes:      make(map[string]authorizationCodeRecord),
-		refreshToken:   make(map[string]refreshTokenRecord),
-		consumedTokens: make(map[string]consumedTokenTombstone),
-		done:           make(chan struct{}),
+		authCodes:  make(map[string]authorizationCodeRecord),
+		families:   make(map[string]refreshTokenRecord),
+		references: make(map[string]refreshReference),
+		done:       make(chan struct{}),
 	}
 	go s.sweepExpired()
 	return s
@@ -74,14 +74,14 @@ func (s *memoryStore) sweepExpired() {
 					delete(s.authCodes, code)
 				}
 			}
-			for token, rec := range s.refreshToken {
+			for family, rec := range s.families {
 				if rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
-					delete(s.refreshToken, token)
+					delete(s.families, family)
 				}
 			}
-			for h, tomb := range s.consumedTokens {
-				if tomb.ExpiresAt > 0 && nowUnix > tomb.ExpiresAt {
-					delete(s.consumedTokens, h)
+			for h, ref := range s.references {
+				if ref.ExpiresAt > 0 && nowUnix > ref.ExpiresAt {
+					delete(s.references, h)
 				}
 			}
 			s.mu.Unlock()
@@ -141,84 +141,54 @@ func hashRefreshToken(token string) string {
 func (s *memoryStore) putRefreshToken(token string, rec refreshTokenRecord, ttl time.Duration) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rec.ExpiresAt = time.Now().UTC().Add(ttl).Unix()
-	s.refreshToken[hashRefreshToken(token)] = rec
+	rec.ActiveHash = hashRefreshToken(token)
+	rec.ExpiresAt = time.Now().Add(ttl).Unix()
+	s.families[rec.FamilyID] = rec
+	s.references[rec.ActiveHash] = refreshReference{rec.FamilyID, rec.ExpiresAt}
 	return nil
 }
 
-func (s *memoryStore) getRefreshToken(token string) (refreshTokenRecord, bool, error) {
+func (s *memoryStore) getRefreshFamily(token string) (refreshTokenRecord, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	h := hashRefreshToken(token)
-	rec, ok := s.refreshToken[h]
-	if !ok {
+	now := time.Now().Unix()
+	ref, ok := s.references[hashRefreshToken(token)]
+	if !ok || now >= ref.ExpiresAt {
 		return refreshTokenRecord{}, false, nil
 	}
-	if rec.ExpiresAt > 0 && time.Now().UTC().Unix() > rec.ExpiresAt {
-		delete(s.refreshToken, h)
+	rec, ok := s.families[ref.FamilyID]
+	if !ok || now >= rec.ExpiresAt {
 		return refreshTokenRecord{}, false, nil
 	}
 	return rec, true, nil
 }
 
-func (s *memoryStore) consumeRefreshToken(token string, familyID string, tombstoneTTL time.Duration) (refreshTokenRecord, bool, error) {
+func (s *memoryStore) rotateRefreshToken(oldToken, newToken string, rec refreshTokenRecord, ttl time.Duration) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	h := hashRefreshToken(token)
-	rec, ok := s.refreshToken[h]
-	if !ok {
-		return refreshTokenRecord{}, false, nil
+	now := time.Now()
+	oldHash := hashRefreshToken(oldToken)
+	ref, exists := s.references[oldHash]
+	current, ok := s.families[rec.FamilyID]
+	if !exists || !ok || ref.FamilyID != rec.FamilyID || now.Unix() >= ref.ExpiresAt || now.Unix() >= current.ExpiresAt {
+		return false, nil
 	}
-	delete(s.refreshToken, h)
-	if rec.ExpiresAt > 0 && time.Now().UTC().Unix() > rec.ExpiresAt {
-		return refreshTokenRecord{}, false, nil
+	if current.ActiveHash != oldHash {
+		delete(s.families, rec.FamilyID)
+		return false, nil
 	}
-	// Atomically write the consumed-token tombstone under the same lock
-	// so there is no window where the token is deleted but the tombstone
-	// is not yet present. This ensures post-consumption replay always
-	// finds the family ID for revocation.
-	tombFamily := familyID
-	if tombFamily == "" {
-		tombFamily = rec.FamilyID
-	}
-	if tombFamily != "" && tombstoneTTL > 0 {
-		s.consumedTokens[h] = consumedTokenTombstone{
-			FamilyID:  tombFamily,
-			ExpiresAt: time.Now().UTC().Add(tombstoneTTL).Unix(),
-		}
-	}
-	return rec, true, nil
+	current.ActiveHash = hashRefreshToken(newToken)
+	current.ExpiresAt = now.Add(ttl).Unix()
+	s.families[rec.FamilyID] = current
+	ref.ExpiresAt = current.ExpiresAt
+	s.references[oldHash] = ref
+	s.references[current.ActiveHash] = ref
+	return true, nil
 }
 
-func (s *memoryStore) deleteRefreshToken(token string) {
+func (s *memoryStore) revokeRefreshFamily(familyID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.refreshToken, hashRefreshToken(token))
-}
-
-func (s *memoryStore) deleteRefreshTokensByFamily(familyID string) {
-	if familyID == "" {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for h, rec := range s.refreshToken {
-		if rec.FamilyID == familyID {
-			delete(s.refreshToken, h)
-		}
-	}
-}
-
-func (s *memoryStore) getConsumedTokenFamily(tokenHash string) (string, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	tomb, ok := s.consumedTokens[tokenHash]
-	if !ok {
-		return "", false, nil
-	}
-	if tomb.ExpiresAt > 0 && time.Now().UTC().Unix() > tomb.ExpiresAt {
-		delete(s.consumedTokens, tokenHash)
-		return "", false, nil
-	}
-	return tomb.FamilyID, true, nil
+	delete(s.families, familyID)
+	return nil
 }

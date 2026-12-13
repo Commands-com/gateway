@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -12,15 +13,27 @@ import (
 	"github.com/google/uuid"
 )
 
+const (
+	publicIngressAllowMethods        = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+	publicIngressDefaultAllowHeaders = "Content-Type, Accept, X-Webchat-Secret"
+	publicIngressMaxAgeSeconds       = "86400"
+	publicIngressVaryHeader          = "Origin, Access-Control-Request-Headers"
+)
+
 func (h *Handler) HandlePublicIngress(c fiber.Ctx) error {
+	corsEnabled := applyPublicIngressCORSHeaders(c)
+
 	routeID := strings.TrimSpace(c.Params("route_id"))
 	routeToken := strings.TrimSpace(c.Params("route_token"))
 	if routeID == "" || routeToken == "" {
 		return c.SendStatus(fiber.StatusNotFound)
 	}
+	if strings.EqualFold(c.Method(), fiber.MethodOptions) {
+		return c.SendStatus(fiber.StatusNoContent)
+	}
 
 	now := time.Now().UTC()
-	route, found, err := h.store.GetIntegrationRoute(c.Context(), routeID)
+	route, found, err := h.getIntegrationRoute(c.Context(), routeID)
 	if err != nil {
 		return c.SendStatus(fiber.StatusServiceUnavailable)
 	}
@@ -44,15 +57,10 @@ func (h *Handler) HandlePublicIngress(c fiber.Ctx) error {
 	if routeCopy.Status != "active" {
 		return c.SendStatus(fiber.StatusServiceUnavailable)
 	}
-	_, leaseFound, err := h.store.GetRouteLease(c.Context(), routeID)
-	if err != nil {
+	activationToken := strings.TrimSpace(routeCopy.ActivationStatusToken)
+	if activationToken == "" {
 		return c.SendStatus(fiber.StatusServiceUnavailable)
 	}
-	if !leaseFound {
-		return c.SendStatus(fiber.StatusServiceUnavailable)
-	}
-	// If the lease is held by a different node, still proceed — sendTunnelRequest
-	// will forward via the MessageBus for cross-node routing.
 
 	// Enforce body size limit BEFORE reading the body into memory to prevent
 	// large requests from being fully buffered before rejection. Check
@@ -126,17 +134,20 @@ func (h *Handler) HandlePublicIngress(c fiber.Ctx) error {
 	// background goroutines that outlive the Fiber handler. Fiber recycles
 	// the underlying fasthttp.RequestCtx after the handler returns, so
 	// passing c.Context() would cause data races or panics.
-	tunnelCtx, tunnelCancel := context.WithTimeout(context.Background(), deadline)
+	// The route deadline starts when ingress was accepted, not after body,
+	// subscription, and routing setup. Preserve that absolute budget across
+	// nodes so delayed setup cannot outlive the HTTP request and still launch a
+	// device-side action.
+	tunnelCtx, tunnelCancel := context.WithDeadline(context.Background(), now.Add(deadline))
 	defer tunnelCancel()
-	inflight, err := h.sendTunnelRequest(tunnelCtx, routeID, requestFrame)
+	inflight, err := h.sendTunnelRequest(tunnelCtx, routeID, activationToken, requestFrame)
 	if err != nil {
 		slog.Warn("tunnel send failed", "route", routeID, "err", err)
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(tunnelCtx.Err(), context.DeadlineExceeded) {
+			return c.SendStatus(fiber.StatusGatewayTimeout)
+		}
 		return c.SendStatus(fiber.StatusServiceUnavailable)
 	}
-
-	timer := time.NewTimer(deadline)
-	defer timer.Stop()
-
 	select {
 	case resp := <-inflight.responseCh:
 		if resp == nil {
@@ -163,6 +174,14 @@ func (h *Handler) HandlePublicIngress(c fiber.Ctx) error {
 			if isBlockedTunnelResponseHeader(headLower) {
 				continue
 			}
+			if headLower == "vary" {
+				if corsEnabled {
+					c.Set(headerKey, combineHeaderValueTokens(publicIngressVaryHeader, headerVal))
+				} else {
+					c.Set(headerKey, headerVal)
+				}
+				continue
+			}
 			c.Set(headerKey, headerVal)
 		}
 		if resp.BodyBase64 != "" {
@@ -177,16 +196,56 @@ func (h *Handler) HandlePublicIngress(c fiber.Ctx) error {
 			return c.SendStatus(fiber.StatusBadGateway)
 		}
 		return c.Status(resp.Status).Send(nil)
-	case <-timer.C:
+	case <-tunnelCtx.Done():
 		slog.Warn("deadline exceeded", "route", routeID, "request", requestID, "deadline_ms", routeCopy.DeadlineMs)
 		return c.SendStatus(fiber.StatusGatewayTimeout)
 	}
 }
 
+func applyPublicIngressCORSHeaders(c fiber.Ctx) bool {
+	origin := strings.TrimSpace(c.Get("Origin"))
+	if origin == "" {
+		return false
+	}
+
+	allowHeaders := strings.TrimSpace(c.Get("Access-Control-Request-Headers"))
+	if allowHeaders == "" {
+		allowHeaders = publicIngressDefaultAllowHeaders
+	}
+
+	c.Set("Access-Control-Allow-Origin", origin)
+	c.Set("Access-Control-Allow-Methods", publicIngressAllowMethods)
+	c.Set("Access-Control-Allow-Headers", allowHeaders)
+	c.Set("Access-Control-Max-Age", publicIngressMaxAgeSeconds)
+	c.Set("Vary", publicIngressVaryHeader)
+	return true
+}
+
+func combineHeaderValueTokens(values ...string) string {
+	seen := make(map[string]struct{})
+	ordered := make([]string, 0)
+	for _, value := range values {
+		for _, token := range strings.Split(value, ",") {
+			trimmed := strings.TrimSpace(token)
+			if trimmed == "" {
+				continue
+			}
+			key := strings.ToLower(trimmed)
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
+			ordered = append(ordered, trimmed)
+		}
+	}
+	return strings.Join(ordered, ", ")
+}
+
 // blockedTunnelResponseHeaders is the set of HTTP headers that must not be
 // passed through from the agent's tunnel response to the public HTTP client.
 // These include hop-by-hop headers, headers that could cause HTTP desync, and
-// security-sensitive headers that could enable session fixation or CORS bypass.
+// security-sensitive headers that could enable session fixation. Browser-facing
+// CORS for public ingress is owned by the gateway and applied above.
 var blockedTunnelResponseHeaders = map[string]struct{}{
 	"host":                             {},
 	"connection":                       {},

@@ -33,12 +33,11 @@ Please keep contributions self-contained, reviewable, and honest about tradeoffs
 
 ## Development
 
-Typical local setup:
+Use Go 1.26.6 or newer and Node 24.7+. Run demo mode only on an isolated development host.
 
 ```bash
-cp .env.example .env
 go test ./...
-go run ./cmd/server
+AUTH_MODE=demo JWT_SIGNING_KEY="$(openssl rand -hex 32)" go run ./cmd/server
 ```
 
 Useful checks:
@@ -46,7 +45,12 @@ Useful checks:
 ```bash
 go test ./...
 go vet ./...
+go mod tidy -diff
+node internal/console/check-pq-crypto.mjs
+node internal/console/check-pq-console.mjs
 ```
+
+Use Node 24.7+ for the console checks. For the full Go suite, point `TEST_REDIS_URL` and `TEST_OAUTH_REDIS_URL` at **two separate disposable Redis databases** on a test-only instance. For example, use databases 15 and 14. Gateway tests flush their database while OAuth tests run in parallel. Local runs skip cases without their respective URLs. CI requires both.
 
 If you change formatting-sensitive Go files, run `gofmt` before opening a PR.
 

@@ -1,5 +1,12 @@
 .env
+.env.*
+!.env.example
 bin/
-server
+/server
 *.log
 .claude
+
+*-adminsdk-*.json
+*.pem
+.local-dev/
+.DS_Store

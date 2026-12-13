@@ -10,14 +10,52 @@ on:
 jobs:
   go:
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      TEST_REDIS_URL: redis://localhost:6379/15
+      TEST_OAUTH_REDIS_URL: redis://localhost:6379/14
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Check the sample environment in Bash and Docker Compose
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            set -a
+            source .env.example
+            set +a
+            test "$OAUTH_CLIENT_NAME" = "OSS Gateway"
+          )
+          sample="$(mktemp -d)"
+          cp docker-compose.yml "$sample/"
+          cp .env.example "$sample/.env"
+          docker compose -f "$sample/docker-compose.yml" --env-file "$sample/.env" config --format json |
+            jq -e '.services.gateway.environment | .OAUTH_CLIENT_NAME == "OSS Gateway" and .BIND_ADDRESS == "0.0.0.0" and .STATE_BACKEND == "redis"' > /dev/null
 
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Verify console handshake
+        run: |
+          node internal/console/check-pq-crypto.mjs
+          node internal/console/check-pq-console.mjs
 
       - name: Verify Formatting
         run: |

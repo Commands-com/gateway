@@ -22,11 +22,13 @@ import (
 // the caller's own devices.
 func TestHealthCountersAreOwnerScoped(t *testing.T) {
 	h := NewHandler(&config.Config{
-		FrontendURL:   "https://frontend.example",
-		StateBackend:  config.StateBackendMemory,
-		PublicBaseURL: "http://localhost:8080",
-		AuthMode:      config.AuthModeDemo,
+		FrontendURL:    "https://frontend.example",
+		StateBackend:   config.StateBackendMemory,
+		PublicBaseURL:  "http://localhost:8080",
+		AuthMode:       config.AuthModeDemo,
+		SuperAdminUIDs: []string{"admin"},
 	})
+	defer h.Close()
 
 	ctx := context.Background()
 	now := time.Now().UTC().Unix()
@@ -150,7 +152,20 @@ func TestHealthCountersAreOwnerScoped(t *testing.T) {
 		return int(f)
 	}
 
+	if public := doHealth(""); len(public) != 1 || public["status"] != "ok" {
+		t.Fatalf("unexpected public health data: %v", public)
+	}
 	o1 := doHealth("owner1")
+	admin := doHealth("admin")
+	if intOf(admin, "devices") != 5 {
+		t.Fatalf("admin should see all devices: %v", admin)
+	}
+	for _, key := range []string{"agents", "tunnels", "inflight", "event_backlogs"} {
+		if _, ok := o1[key]; ok {
+			t.Fatalf("regular user saw gateway-wide %s", key)
+		}
+		intOf(admin, key)
+	}
 	if got := intOf(o1, "devices"); got != 2 {
 		t.Fatalf("owner1 devices: got %d want 2 (global count leaking through?)", got)
 	}

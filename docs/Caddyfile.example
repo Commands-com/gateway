@@ -1,0 +1,11 @@
+gateway.example.com {
+	reverse_proxy 127.0.0.1:8080 {
+		# Set PROXY_HEADER=X-Real-IP and TRUSTED_PROXY_IPS to the immediate proxy IP on the gateway.
+		header_up X-Real-IP {remote_host}
+		flush_interval -1
+		stream_close_delay 5m
+		transport http {
+			dial_timeout 5s
+		}
+	}
+}

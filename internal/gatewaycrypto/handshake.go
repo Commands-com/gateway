@@ -3,8 +3,10 @@ package gatewaycrypto
 import (
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 )
 
@@ -57,12 +59,21 @@ func ConstantTimeEqualBase64(aB64, bB64 string) bool {
 
 // VerifyAgentSignature verifies the agent's handshake signature against transcript hash bytes.
 func VerifyAgentSignature(agentIdentityPublicKeyB64, transcriptHashB64, signatureB64 string) error {
+	return verifyAgentSignature(agentIdentityPublicKeyB64, transcriptHashB64, signatureB64, sha256.Size)
+}
+
+// VerifyAgentSignatureV2 verifies the domain-separated SHA-512 v2 transcript.
+func VerifyAgentSignatureV2(agentIdentityPublicKeyB64, transcriptHashB64, signatureB64 string) error {
+	return verifyAgentSignature(agentIdentityPublicKeyB64, transcriptHashB64, signatureB64, sha512.Size)
+}
+
+func verifyAgentSignature(agentIdentityPublicKeyB64, transcriptHashB64, signatureB64 string, hashSize int) error {
 	pub, err := decodeBase64Fixed(agentIdentityPublicKeyB64, ed25519.PublicKeySize, "agent identity public key")
 	if err != nil {
 		return err
 	}
 
-	transcriptHash, err := decodeBase64Fixed(transcriptHashB64, sha256.Size, "transcript hash")
+	transcriptHash, err := decodeBase64Fixed(transcriptHashB64, hashSize, "transcript hash")
 	if err != nil {
 		return err
 	}
@@ -80,4 +91,20 @@ func VerifyAgentSignature(agentIdentityPublicKeyB64, transcriptHashB64, signatur
 	}
 
 	return nil
+}
+
+// BuildTranscriptHashV2 uses unambiguous uint32-big-endian UTF-8 lengths and
+// a protocol domain. All negotiated parameters and both identity keys bind the
+// authenticated transcript, so v1 and v2 signatures cannot be interchanged.
+func BuildTranscriptHashV2(suite, sessionID, handshakeID, deviceID, conversationID,
+	clientKey, clientNonce, ciphertext, identityKey, pqIdentityKey string) string {
+	hash := sha512.New()
+	var length [4]byte
+	for _, value := range []string{"commands.com/gateway/handshake/v2", suite, sessionID,
+		handshakeID, deviceID, conversationID, clientKey, clientNonce, ciphertext, identityKey, pqIdentityKey} {
+		binary.BigEndian.PutUint32(length[:], uint32(len(value)))
+		hash.Write(length[:])
+		hash.Write([]byte(value))
+	}
+	return base64.StdEncoding.EncodeToString(hash.Sum(nil))
 }

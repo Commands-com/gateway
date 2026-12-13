@@ -14,7 +14,7 @@ type FirebaseVerifier struct {
 	client *firebaseauth.Client
 }
 
-func NewFirebaseVerifier(ctx context.Context, projectID, credentialsPath string) (*FirebaseVerifier, error) {
+func NewFirebaseVerifier(ctx context.Context, projectID, credentialsPath, credentialsJSON string) (*FirebaseVerifier, error) {
 	projectID = strings.TrimSpace(projectID)
 	if projectID == "" {
 		return nil, fmt.Errorf("firebase project id is required")
@@ -22,7 +22,10 @@ func NewFirebaseVerifier(ctx context.Context, projectID, credentialsPath string)
 
 	cfg := &firebase.Config{ProjectID: projectID}
 	var opts []option.ClientOption
-	if strings.TrimSpace(credentialsPath) != "" {
+	// Prefer inline JSON credentials (e.g. from Secrets Manager) over file path.
+	if strings.TrimSpace(credentialsJSON) != "" {
+		opts = append(opts, option.WithCredentialsJSON([]byte(credentialsJSON)))
+	} else if strings.TrimSpace(credentialsPath) != "" {
 		opts = append(opts, option.WithCredentialsFile(credentialsPath))
 	}
 

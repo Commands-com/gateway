@@ -125,6 +125,61 @@ func TestAgentWebSocketReconnectE2E(t *testing.T) {
 	}
 }
 
+func TestTransportTokenRenewalE2E(t *testing.T) {
+	ownerIdentityKey, _ := testEd25519Identity("owner-renew")
+
+	// Use a short TTL so that renewal fires quickly during the test.
+	// The renewal goroutine fires at TTL/2 = 1s.
+	shortTTL := 2 * time.Second
+
+	h := NewHandler(&config.Config{
+		StateBackend:           config.StateBackendMemory,
+		PublicBaseURL:          "http://localhost:8080",
+		FrontendURL:            "https://example.com",
+		RequireEncryptedFrames: true,
+		IdempotencyTTLSeconds:  300,
+		TransportTokenSecret:   "transport-secret-for-renewal-test",
+		TransportTokenTTL:      shortTTL,
+	})
+	httpBase, wsBase, cleanup := startGatewayWSHarness(t, h)
+	defer cleanup()
+
+	client := &http.Client{Timeout: 3 * time.Second}
+
+	mustHTTPJSON(t, client, fiber.MethodPut, httpBase+"/gateway/v1/devices/devrenew1/identity-key", identityPayload(ownerIdentityKey), "owner-renew", "renew@example.com", fiber.StatusNoContent)
+
+	agentURL := wsBase + "/gateway/v1/agent/connect?device_id=devrenew1"
+	conn := mustDialWS(t, agentURL, "owner-renew", "renew@example.com")
+	defer conn.Close()
+
+	// Read the initial gateway.connected and transport.init frames.
+	_ = mustReadWSJSONByType(t, conn, 2*time.Second, "gateway.connected")
+	initFrame := mustReadWSJSONByType(t, conn, 2*time.Second, "transport.init")
+	initToken := strings.TrimSpace(asString(initFrame["transport_token"]))
+	if initToken == "" {
+		t.Fatalf("expected transport_token in transport.init frame")
+	}
+
+	// Wait for a transport.renew frame (should arrive after ~1s = TTL/2).
+	renewFrame := mustReadWSJSONByType(t, conn, shortTTL+time.Second, "transport.renew")
+	renewToken := strings.TrimSpace(asString(renewFrame["transport_token"]))
+	if renewToken == "" {
+		t.Fatalf("expected transport_token in transport.renew frame")
+	}
+	if renewToken == initToken {
+		t.Fatalf("renewed token must differ from the initial token")
+	}
+
+	// Verify the renewed token includes expected fields.
+	if renewFrame["device_id"] != "devrenew1" {
+		t.Fatalf("expected device_id=devrenew1 in transport.renew, got %v", renewFrame["device_id"])
+	}
+	expiresIn, ok := renewFrame["expires_in"].(float64)
+	if !ok || expiresIn <= 0 {
+		t.Fatalf("expected positive expires_in in transport.renew, got %v", renewFrame["expires_in"])
+	}
+}
+
 func TestTunnelIngressReconnectE2E(t *testing.T) {
 	h := NewHandler(&config.Config{StateBackend: config.StateBackendMemory, PublicBaseURL: "http://localhost:8080", FrontendURL: "https://example.com"})
 	httpBase, wsBase, cleanup := startGatewayWSHarness(t, h)
@@ -257,6 +312,9 @@ func startGatewayWSHarness(t *testing.T, h *Handler) (string, string, func()) {
 	group.Post("/sessions/:session_id/handshake/client-init", h.PostHandshakeClientInit)
 	group.Get("/sessions/:session_id/handshake/:handshake_id", h.GetHandshake)
 	group.Post("/sessions/:session_id/messages", h.PostSessionMessage)
+	group.Post("/sessions/:session_id/cancel", h.PostSessionCancel)
+	group.Get("/sessions/:session_id/events", h.GetSessionEvents)
+	group.Get("/usage", h.GetUsage)
 	group.Post("/integrations/routes", h.CreateIntegrationRoute)
 	group.Use("/agent/connect", h.RequireAgentWebSocketUpgrade)
 	group.Get("/agent/connect", h.AgentConnectWebSocket())
@@ -276,7 +334,9 @@ func startGatewayWSHarness(t *testing.T, h *Handler) (string, string, func()) {
 	}()
 
 	cleanup := func() {
-		_ = app.Shutdown()
+		// A test client may leave an idle keep-alive connection behind. Bound
+		// cleanup so one such connection cannot wedge the entire package suite.
+		_ = app.ShutdownWithTimeout(2 * time.Second)
 		_ = listener.Close()
 		select {
 		case <-serveDone:

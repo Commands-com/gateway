@@ -1,0 +1,9 @@
+**
+!go.mod
+!go.sum
+!cmd/**/*.go
+!internal/**/*.go
+!internal/gateway/scripts/*.lua
+!internal/console/console.html
+!internal/console/gateway-pq.js
+**/*_test.go

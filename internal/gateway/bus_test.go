@@ -3,6 +3,8 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -41,5 +43,29 @@ func TestInMemoryMessageBusPublishTunnelRequestBackpressure(t *testing.T) {
 	})
 	if !errors.Is(err, ErrMessageBusBackpressure) {
 		t.Fatalf("expected ErrMessageBusBackpressure, got %v", err)
+	}
+}
+
+func TestInMemoryMessageBusBackgroundSubscriptionsDoNotLeakWaiters(t *testing.T) {
+	bus := NewInMemoryMessageBus()
+	before := runtime.NumGoroutine()
+	unsubs := make([]func(), 0, 256)
+	for i := 0; i < 256; i++ {
+		unsub, err := bus.SubscribeAgentRelay(context.Background(), fmt.Sprintf("node-%d", i), make(chan AgentRelayMessage, 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		unsubs = append(unsubs, unsub)
+	}
+	runtime.Gosched()
+	time.Sleep(10 * time.Millisecond)
+	// A Background context has no cancellation channel. The old implementation
+	// started one permanent waiter per subscription (256 here); tolerate a few
+	// unrelated runtime/test goroutines but not a proportional leak.
+	if delta := runtime.NumGoroutine() - before; delta > 16 {
+		t.Fatalf("background subscriptions leaked cancellation waiters: delta=%d", delta)
+	}
+	for _, unsub := range unsubs {
+		unsub()
 	}
 }

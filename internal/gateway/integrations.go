@@ -24,9 +24,9 @@ const (
 	defaultIntegrationDeadlineMS      = 2500
 	minIntegrationDeadlineMS          = 500
 	maxIntegrationDeadlineMS          = 10000
-	defaultIntegrationMaxBodyBytes    = 1024 * 1024 // 1 MB — limits memory per request for base64 encoding
+	defaultIntegrationMaxBodyBytes    = 10 * 1024 * 1024 // 10 MB — matches desktop/spec defaults while staying under the 16 MB WS frame cap after base64 inflation
 	minIntegrationMaxBodyBytes        = 1024
-	maxIntegrationMaxBodyBytes        = 5 * 1024 * 1024 // 5 MB — hard cap; base64 expands to ~6.7 MB, within 16 MB frame limit
+	maxIntegrationMaxBodyBytes        = 10 * 1024 * 1024 // 10 MB — base64 expands to ~13.3 MB, still within the 16 MB tunnel frame limit
 	defaultIntegrationTokenMaxAgeDays = 90
 	minIntegrationTokenMaxAgeDays     = 1
 	maxIntegrationTokenMaxAgeDays     = 365
@@ -50,7 +50,9 @@ type integrationRoute struct {
 	TokenLastUsedAt        string `json:"token_last_used_at,omitempty"`
 	CreatedAt              string `json:"created_at"`
 	UpdatedAt              string `json:"updated_at"`
-	Version                int64  `json:"-"`
+	Version                int64  `json:"version,omitempty"`
+	ActivationStatusToken  string `json:"activation_status_token,omitempty"`
+	DeactivationToken      string `json:"deactivation_token,omitempty"`
 	TokenCurrentHash       string
 	TokenPreviousHash      string
 	TokenPreviousExpiresAt string
@@ -65,6 +67,26 @@ func integrationErrorResponse(code, message string, details map[string]string) f
 		errMap["details"] = details
 	}
 	return fiber.Map{"error": errMap}
+}
+
+func routePersistenceFailure(c fiber.Ctx, id, message string, uncertain bool) error {
+	body := integrationErrorResponse("route_write_not_confirmed", message, nil)
+	body["route_id"] = id
+	body["live_change_may_have_applied"] = uncertain
+	return c.Status(fiber.StatusServiceUnavailable).JSON(body)
+}
+
+// Remove only the exact never-modified reservation made by this create. A
+// concurrent activation, edit or delete owns its own persistence outcome.
+func (h *Handler) rollbackRouteCreate(ctx context.Context, created integrationRoute) bool {
+	created.Version = 1
+	removed, err := h.store.RollbackIntegrationRouteCreate(ctx, created)
+	if err != nil || !removed {
+		return false
+	}
+	// A lost DynamoDB response can hide a successful write. A terminal marker
+	// prevents that record or a delayed write from being restored.
+	return h.durable.DeleteRoute(ctx, created.OwnerUID, created.RouteID) == nil
 }
 
 func integrationPublicURL(baseURL, routeID, token string) string {
@@ -148,23 +170,33 @@ func (h *Handler) CreateIntegrationRoute(c fiber.Ctx) error {
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(integrationErrorResponse("internal_error", "Failed to load device", nil))
 	}
-	if !found {
-		// Demo mode: auto-register a minimal device record on first use so
-		// headless agents (e.g. Shep daemon during local development) can
-		// bootstrap without first performing the full identity-key PUT.
-		// Production modes still require explicit device registration.
-		if h.cfg != nil && h.cfg.AuthMode == config.AuthModeDemo {
-			now := time.Now().UTC().Unix()
-			device = deviceRecord{
-				DeviceID:    deviceID,
-				OwnerUID:    principal.UID,
-				OwnerEmail:  canonicalEmail(principal.Email),
-				DisplayName: deviceID,
-				UpdatedAt:   now,
-			}
-			if err := h.store.SaveDevice(c.Context(), device); err != nil {
+	if !found && h.cfg != nil && h.cfg.AuthMode == config.AuthModeDemo && !h.cfg.DemoAuthDisabled {
+		// Headless demo clients may bootstrap without an identity-key PUT. Use
+		// create-only atomic storage: a concurrent owner must never be replaced.
+		limiter, ok := h.store.(interface {
+			SaveDeviceWithOwnerLimit(context.Context, deviceRecord, int) error
+		})
+		if !ok {
+			return c.Status(fiber.StatusInternalServerError).JSON(integrationErrorResponse("internal_error", "Atomic device registration is unavailable", nil))
+		}
+		device = deviceRecord{DeviceID: deviceID, OwnerUID: principal.UID,
+			OwnerEmail: canonicalEmail(principal.Email), DisplayName: deviceID, UpdatedAt: time.Now().UTC().Unix()}
+		if saveErr := limiter.SaveDeviceWithOwnerLimit(c.Context(), device, maxDevicesPerOwner); saveErr != nil {
+			switch saveErr.Error() {
+			case "device_limit_exceeded":
+				return c.Status(fiber.StatusTooManyRequests).JSON(integrationErrorResponse("device_limit_exceeded", "Too many registered devices", nil))
+			case "device_already_exists":
+				device, found, err = h.store.GetDevice(c.Context(), deviceID)
+				if err != nil {
+					return c.Status(fiber.StatusInternalServerError).JSON(integrationErrorResponse("internal_error", "Failed to load device", nil))
+				}
+				if !found {
+					return c.Status(fiber.StatusConflict).JSON(integrationErrorResponse("device_registration_conflict", "Device registration changed; please retry", nil))
+				}
+			default:
 				return c.Status(fiber.StatusInternalServerError).JSON(integrationErrorResponse("internal_error", "Failed to auto-register device", nil))
 			}
+		} else {
 			found = true
 		}
 	}
@@ -174,6 +206,10 @@ func (h *Handler) CreateIntegrationRoute(c fiber.Ctx) error {
 	if device.OwnerUID != principal.UID {
 		return c.Status(fiber.StatusForbidden).JSON(integrationErrorResponse("forbidden", "You do not own this device", nil))
 	}
+
+	// Per-owner route limit is enforced atomically in
+	// SaveIntegrationRouteWithOwnerLimit below to prevent TOCTOU races
+	// from concurrent route creation requests.
 
 	req.InterfaceType = strings.TrimSpace(req.InterfaceType)
 	if !interfaceTypePattern.MatchString(req.InterfaceType) {
@@ -198,7 +234,9 @@ func (h *Handler) CreateIntegrationRoute(c fiber.Ctx) error {
 
 	maxBodyBytes := defaultIntegrationMaxBodyBytes
 	if req.MaxBodyBytes != nil {
-		maxBodyBytes = *req.MaxBodyBytes
+		if *req.MaxBodyBytes != 0 {
+			maxBodyBytes = *req.MaxBodyBytes
+		}
 		if maxBodyBytes < minIntegrationMaxBodyBytes || maxBodyBytes > maxIntegrationMaxBodyBytes {
 			return c.Status(fiber.StatusBadRequest).JSON(integrationErrorResponse("invalid_request", fmt.Sprintf("max_body_bytes must be between %d and %d", minIntegrationMaxBodyBytes, maxIntegrationMaxBodyBytes), nil))
 		}
@@ -253,8 +291,9 @@ func (h *Handler) CreateIntegrationRoute(c fiber.Ctx) error {
 		TokenCurrentHash: hashRouteToken(plainToken),
 	}
 
-	// Use atomic save-with-limit to enforce the per-owner route cap
-	// under a single lock so concurrent requests cannot bypass it.
+	// Use atomic save-with-limit when the store supports it (both in-memory
+	// and Redis implementations do). This enforces the per-owner route cap
+	// under a single lock/Lua script so concurrent requests cannot bypass it.
 	if limiter, ok := h.store.(interface {
 		SaveIntegrationRouteWithOwnerLimit(ctx context.Context, route *integrationRoute, maxRoutes int) error
 	}); ok {
@@ -269,6 +308,11 @@ func (h *Handler) CreateIntegrationRoute(c fiber.Ctx) error {
 		if err := h.store.SaveIntegrationRoute(c.Context(), route); err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(integrationErrorResponse("internal_error", "Failed to save route", nil))
 		}
+	}
+
+	if err := h.durable.PutRoute(c.Context(), route); err != nil {
+		removed := h.rollbackRouteCreate(c.Context(), *route)
+		return routePersistenceFailure(c, routeID, "Creation was not confirmed. Check this route ID and delete any remaining route before retrying.", !removed)
 	}
 
 	publicURL := integrationPublicURL(h.cfg.PublicBaseURL, routeID, plainToken)
@@ -323,7 +367,7 @@ func (h *Handler) UpdateIntegrationRoute(c fiber.Ctx) error {
 	// Pre-flight: read the route to validate ownership and request fields before
 	// the atomic update. This avoids performing side-effects (tunnel deactivation)
 	// inside the mutator.
-	route, found, err := h.store.GetIntegrationRoute(c.Context(), routeID)
+	route, found, err := h.getIntegrationRoute(c.Context(), routeID)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(integrationErrorResponse("internal_error", "Failed to load route", nil))
 	}
@@ -341,7 +385,7 @@ func (h *Handler) UpdateIntegrationRoute(c fiber.Ctx) error {
 		}
 	}
 	if req.MaxBodyBytes != nil {
-		if *req.MaxBodyBytes < minIntegrationMaxBodyBytes || *req.MaxBodyBytes > maxIntegrationMaxBodyBytes {
+		if *req.MaxBodyBytes != 0 && (*req.MaxBodyBytes < minIntegrationMaxBodyBytes || *req.MaxBodyBytes > maxIntegrationMaxBodyBytes) {
 			return c.Status(fiber.StatusBadRequest).JSON(integrationErrorResponse("invalid_request", fmt.Sprintf("max_body_bytes must be between %d and %d", minIntegrationMaxBodyBytes, maxIntegrationMaxBodyBytes), nil))
 		}
 	}
@@ -363,18 +407,64 @@ func (h *Handler) UpdateIntegrationRoute(c fiber.Ctx) error {
 	}
 	requestedStatus := strings.TrimSpace(req.Status)
 	needsDeactivation := (requestedStatus == "provisioned" || requestedStatus == "inactive") || (validatedDeviceID != "" && validatedDeviceID != route.DeviceID)
+	if needsDeactivation {
+		unlockGeneration := h.lockRouteGeneration(routeID)
+		defer unlockGeneration()
+		// Activation holds this same gate from Claim through status commit on
+		// this node. Re-read after acquiring it; on other nodes Claim atomically
+		// stamps its pending token into the route, and the mutator below rejects
+		// any generation that appears after this snapshot.
+		refreshed, refreshedFound, refreshErr := h.getIntegrationRoute(c.Context(), routeID)
+		if refreshErr != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(integrationErrorResponse("internal_error", "Failed to reload route", nil))
+		}
+		if !refreshedFound || refreshed == nil {
+			return c.Status(fiber.StatusNotFound).JSON(integrationErrorResponse("route_not_found", "Route not found", nil))
+		}
+		if refreshed.OwnerUID != principal.UID {
+			return c.Status(fiber.StatusForbidden).JSON(integrationErrorResponse("forbidden", "You do not own this route", nil))
+		}
+		route = refreshed
+	}
+	expectedActivationToken := strings.TrimSpace(route.ActivationStatusToken)
 
 	now := time.Now().UTC().Format(time.RFC3339)
+	var deactivatedTunnel *tunnelConn
+	if needsDeactivation && expectedActivationToken != "" {
+		// Retire the exact pending/active generation before mutating route
+		// status. SetRouteActivationStatus cannot then race between the two
+		// operations and overwrite the requested inactive state with `active`.
+		activeDeviceID, deactivated, deactivateErr := h.store.AdminDeactivateRouteActivation(c.Context(), routeID, expectedActivationToken)
+		if deactivateErr != nil {
+			return c.Status(fiber.StatusServiceUnavailable).JSON(integrationErrorResponse("deactivation_unavailable", "Route tunnel generation could not be safely deactivated", nil))
+		}
+		if !deactivated {
+			return c.Status(fiber.StatusConflict).JSON(integrationErrorResponse("version_conflict", "Route activation changed concurrently; please retry", nil))
+		}
+		h.mu.Lock()
+		if tc, ok := h.tunnelConns[activeDeviceID]; ok && tc.routeActivationTokenLocked(routeID) == expectedActivationToken {
+			delete(tc.activatedRoutes, routeID)
+			delete(tc.routeActivationTokens, routeID)
+			deactivatedTunnel = tc
+		}
+		h.mu.Unlock()
+		if deactivatedTunnel != nil {
+			h.stopRouteBusSubscription(deactivatedTunnel, routeID)
+		}
+	}
 
 	// Atomic update with version check
 	updated, err := h.store.UpdateIntegrationRoute(c.Context(), routeID, func(r *integrationRoute) error {
 		if r.OwnerUID != principal.UID {
 			return ErrRouteForbidden
 		}
+		if needsDeactivation && strings.TrimSpace(r.ActivationStatusToken) != expectedActivationToken {
+			return ErrRouteVersionConflict
+		}
 		if req.DeadlineMs != nil {
 			r.DeadlineMs = *req.DeadlineMs
 		}
-		if req.MaxBodyBytes != nil {
+		if req.MaxBodyBytes != nil && *req.MaxBodyBytes != 0 {
 			r.MaxBodyBytes = *req.MaxBodyBytes
 		}
 		if strings.TrimSpace(req.TokenAuthMode) != "" {
@@ -407,22 +497,10 @@ func (h *Handler) UpdateIntegrationRoute(c fiber.Ctx) error {
 		}
 	}
 
-	var deactivatedTunnel *tunnelConn
-	if needsDeactivation {
-		if activeDeviceID, active, _ := h.store.GetActiveRouteDevice(c.Context(), routeID); active {
-			_ = h.store.DeleteActiveRoute(c.Context(), routeID)
-			_ = h.store.ReleaseRouteLease(c.Context(), routeID, h.nodeID)
-			h.mu.Lock()
-			if tc, ok := h.tunnelConns[activeDeviceID]; ok {
-				delete(tc.activatedRoutes, routeID)
-				deactivatedTunnel = tc
-			}
-			h.mu.Unlock()
-			if deactivatedTunnel != nil {
-				h.stopRouteBusSubscription(deactivatedTunnel, routeID)
-			}
-		}
-	}
+	// Persist only after exact-generation cleanup succeeds. If a successor won
+	// concurrently, the caller receives a conflict instead of a false inactive
+	// acknowledgement.
+	persistErr := h.durable.PutRoute(c.Context(), updated)
 
 	if deactivatedTunnel != nil {
 		_ = deactivatedTunnel.writeJSON(map[string]any{
@@ -433,6 +511,9 @@ func (h *Handler) UpdateIntegrationRoute(c fiber.Ctx) error {
 		})
 	}
 
+	if persistErr != nil {
+		return routePersistenceFailure(c, routeID, "The live route may have changed. Check its current settings and retry the update.", true)
+	}
 	return c.Status(fiber.StatusOK).JSON(fiber.Map{"route": integrationRouteResponse(*updated)})
 }
 
@@ -449,7 +530,7 @@ func (h *Handler) DeleteIntegrationRoute(c fiber.Ctx) error {
 
 	now := time.Now().UTC().Format(time.RFC3339)
 	var deactivatedTunnel *tunnelConn
-	route, found, err := h.store.GetIntegrationRoute(c.Context(), routeID)
+	route, found, err := h.routeForDeletion(c.Context(), principal.UID, routeID)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(integrationErrorResponse("internal_error", "Failed to load route", nil))
 	}
@@ -460,12 +541,34 @@ func (h *Handler) DeleteIntegrationRoute(c fiber.Ctx) error {
 		return c.Status(fiber.StatusForbidden).JSON(integrationErrorResponse("forbidden", "You do not own this route", nil))
 	}
 
-	if activeDeviceID, active, _ := h.store.GetActiveRouteDevice(c.Context(), routeID); active {
-		_ = h.store.DeleteActiveRoute(c.Context(), routeID)
-		_ = h.store.ReleaseRouteLease(c.Context(), routeID, h.nodeID)
+	unlockGeneration := h.lockRouteGeneration(routeID)
+	defer unlockGeneration()
+	// Re-read after the local activation gate. A remote Claim publishes its
+	// pending generation token atomically in the route record, so the exact
+	// admin deactivation below also covers claim-to-status transitions.
+	route, found, err = h.routeForDeletion(c.Context(), principal.UID, routeID)
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(integrationErrorResponse("internal_error", "Failed to reload route", nil))
+	}
+	if !found || route == nil {
+		return c.Status(fiber.StatusNotFound).JSON(integrationErrorResponse("route_not_found", "Route not found", nil))
+	}
+	if route.OwnerUID != principal.UID {
+		return c.Status(fiber.StatusForbidden).JSON(integrationErrorResponse("forbidden", "You do not own this route", nil))
+	}
+	expectedActivationToken := strings.TrimSpace(route.ActivationStatusToken)
+	if expectedActivationToken != "" {
+		activeDeviceID, deactivated, deactivateErr := h.store.AdminDeactivateRouteActivation(c.Context(), routeID, expectedActivationToken)
+		if deactivateErr != nil {
+			return c.Status(fiber.StatusServiceUnavailable).JSON(integrationErrorResponse("deactivation_unavailable", "Route tunnel could not be safely deactivated", nil))
+		}
+		if !deactivated {
+			return c.Status(fiber.StatusConflict).JSON(integrationErrorResponse("version_conflict", "Route activation changed concurrently; please retry", nil))
+		}
 		h.mu.Lock()
-		if tc, ok := h.tunnelConns[activeDeviceID]; ok {
+		if tc, ok := h.tunnelConns[activeDeviceID]; ok && tc.routeActivationTokenLocked(routeID) == expectedActivationToken {
 			delete(tc.activatedRoutes, routeID)
+			delete(tc.routeActivationTokens, routeID)
 			deactivatedTunnel = tc
 		}
 		h.mu.Unlock()
@@ -473,7 +576,16 @@ func (h *Handler) DeleteIntegrationRoute(c fiber.Ctx) error {
 			h.stopRouteBusSubscription(deactivatedTunnel, routeID)
 		}
 	}
-	if err := h.store.DeleteIntegrationRoute(c.Context(), routeID); err != nil {
+	// Persist the terminal state before exposing a cache miss. Leave the
+	// live record available for an authorized retry if persistence fails.
+	remove := h.store.DeleteIntegrationRoute
+	if h.durable != nil && (h.durable.routesTable != "" || h.durable.getRouteByIDFn != nil) {
+		if err := h.durable.DeleteRoute(c.Context(), route.OwnerUID, routeID); err != nil {
+			return c.Status(fiber.StatusServiceUnavailable).JSON(integrationErrorResponse("route_delete_not_persisted", "Route deletion was not confirmed. Retry the request.", nil))
+		}
+		remove = h.store.DeleteIntegrationRouteWithBarrier
+	}
+	if err := remove(c.Context(), routeID); err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(integrationErrorResponse("internal_error", "Failed to delete route", nil))
 	}
 
@@ -563,7 +675,7 @@ func (h *Handler) RotateIntegrationRouteToken(c fiber.Ctx) error {
 	newHash := hashRouteToken(newPlainToken)
 
 	// Pre-flight ownership check
-	route, found, err := h.store.GetIntegrationRoute(c.Context(), routeID)
+	route, found, err := h.getIntegrationRoute(c.Context(), routeID)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(integrationErrorResponse("internal_error", "Failed to load route", nil))
 	}
@@ -602,6 +714,10 @@ func (h *Handler) RotateIntegrationRouteToken(c fiber.Ctx) error {
 		default:
 			return c.Status(fiber.StatusInternalServerError).JSON(integrationErrorResponse("internal_error", "Failed to save route", nil))
 		}
+	}
+
+	if err := h.durable.PutRoute(c.Context(), updated); err != nil {
+		return routePersistenceFailure(c, routeID, "The live token may have changed. Rotate again before using the route.", true)
 	}
 
 	resp := fiber.Map{

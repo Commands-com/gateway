@@ -1,9 +1,7 @@
 [build]
-builder = "NIXPACKS"
-buildCommand = "go build -o /app/server ./cmd/server"
+builder = "DOCKERFILE"
 
 [deploy]
-startCommand = "/app/server"
 healthcheckPath = "/readyz"
 healthcheckTimeout = 120
 restartPolicyType = "ON_FAILURE"

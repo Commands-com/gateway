@@ -26,7 +26,7 @@ func TestIssueAndParseAccessToken(t *testing.T) {
 		t.Fatalf("NewManager: %v", err)
 	}
 
-	raw, expiresIn, err := m.IssueAccessToken("user1", "u@example.com", "User One", []string{"device", "gateway:session"}, "demo", time.Hour)
+	raw, expiresIn, err := m.IssueAccessToken("user1", "u@example.com", "User One", []string{"profile"}, "demo", time.Hour)
 	if err != nil {
 		t.Fatalf("IssueAccessToken: %v", err)
 	}
@@ -50,7 +50,7 @@ func TestIssueAndParseAccessToken(t *testing.T) {
 	if claims.Name != "User One" {
 		t.Errorf("name: got %q want %q", claims.Name, "User One")
 	}
-	if claims.Scope != "device gateway:session" {
+	if claims.Scope != "profile" {
 		t.Errorf("scope: got %q", claims.Scope)
 	}
 	if claims.AuthMode != "demo" {
