@@ -9,18 +9,16 @@ import (
 	"github.com/gofiber/fiber/v3"
 )
 
-type fixedWindowCounter struct {
-	windowID int64
-	count    int
-}
+// Each limiter retains at most one window of bounded, owned keys. Reject
+// new keys at capacity without evicting existing clients' active limits.
+const maxFixedWindowKeys = 65536
 
 type fixedWindowLimiter struct {
 	mu        sync.Mutex
 	limit     int
-	window    time.Duration
 	windowSec int64
-	counters  map[string]fixedWindowCounter
-	calls     int
+	windowID  int64
+	counters  map[string]int
 }
 
 func newFixedWindowLimiter(limit int, window time.Duration) *fixedWindowLimiter {
@@ -33,9 +31,8 @@ func newFixedWindowLimiter(limit int, window time.Duration) *fixedWindowLimiter 
 	}
 	return &fixedWindowLimiter{
 		limit:     limit,
-		window:    window,
 		windowSec: windowSec,
-		counters:  make(map[string]fixedWindowCounter),
+		counters:  make(map[string]int),
 	}
 }
 
@@ -53,26 +50,18 @@ func (l *fixedWindowLimiter) Allow(key string, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	rec := l.counters[key]
-	if rec.windowID != windowID {
-		rec.windowID = windowID
-		rec.count = 0
+	// A caller can have sampled the previous window before waiting on mu.
+	// Never let a later lock acquisition roll all counters back.
+	if windowID > l.windowID {
+		clear(l.counters)
+		l.windowID = windowID
 	}
-	if rec.count >= l.limit {
+	count, exists := l.counters[key]
+	if count >= l.limit || (!exists && len(l.counters) >= maxFixedWindowKeys) {
 		return false
 	}
-	rec.count++
-	l.counters[key] = rec
-
-	l.calls++
-	if l.calls%1024 == 0 {
-		for counterKey, counter := range l.counters {
-			if windowID-counter.windowID > 2 {
-				delete(l.counters, counterKey)
-			}
-		}
-	}
-
+	// Fiber may return a borrowed slice of its reusable request buffer.
+	l.counters[strings.Clone(key)] = count + 1
 	return true
 }
 
@@ -124,9 +113,9 @@ func (l *IngressRateLimiter) IPMiddleware() fiber.Handler {
 
 func (l *IngressRateLimiter) RouteMiddleware() fiber.Handler {
 	return func(c fiber.Ctx) error {
-		key := strings.TrimSpace(c.Params("route_id"))
-		if key == "" {
-			key = strings.TrimSpace(c.Path())
+		key := c.Params("route_id")
+		if !routeIDPattern.MatchString(key) {
+			return c.SendStatus(fiber.StatusNotFound)
 		}
 		if l.byRoute.Allow(key, time.Now().UTC()) {
 			return c.Next()

@@ -218,7 +218,7 @@ func TestPublicIngressOptionsUsesHandlerCORS(t *testing.T) {
 		t.Fatalf("app init failed: %v", err)
 	}
 
-	req := httptest.NewRequest(http.MethodOptions, "/integrations/rt_public/tok_public", nil)
+	req := httptest.NewRequest(http.MethodOptions, "/integrations/rt_11111111111111111111111111111111/tok_public", nil)
 	req.Header.Set("Origin", "https://www.portwashingtonai.com")
 	req.Header.Set("Access-Control-Request-Method", "POST")
 	req.Header.Set("Access-Control-Request-Headers", "content-type, x-webchat-secret")

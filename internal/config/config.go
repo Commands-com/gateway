@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -84,13 +85,14 @@ const (
 )
 
 type Config struct {
-	BindAddress       string
-	Port              string
-	PublicBaseURL     string
-	AllowOrigins      []string
-	RedirectAllowlist []string
-	FrontendURL       string
-	NodeID            string
+	BindAddress          string
+	Port                 string
+	PublicBaseURL        string
+	PublicIngressBaseURL string
+	AllowOrigins         []string
+	RedirectAllowlist    []string
+	FrontendURL          string
+	NodeID               string
 
 	RedisURL      string
 	RedisPassword string
@@ -216,13 +218,14 @@ func Load() (*Config, error) {
 	}
 
 	cfg := &Config{
-		BindAddress:       envOrDefault("BIND_ADDRESS", "127.0.0.1"),
-		Port:              envOrDefault("PORT", "8080"),
-		PublicBaseURL:     strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")),
-		AllowOrigins:      csvOrDefault("ALLOW_ORIGINS", []string{"*"}),
-		RedirectAllowlist: csvOrDefault("REDIRECT_ALLOWLIST", defaultRedirects),
-		FrontendURL:       envOrDefault("FRONTEND_URL", "https://example.com"),
-		NodeID:            envOrDefault("NODE_ID", ""),
+		BindAddress:          envOrDefault("BIND_ADDRESS", "127.0.0.1"),
+		Port:                 envOrDefault("PORT", "8080"),
+		PublicBaseURL:        strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")),
+		PublicIngressBaseURL: strings.TrimSpace(os.Getenv("PUBLIC_INGRESS_BASE_URL")),
+		AllowOrigins:         csvOrDefault("ALLOW_ORIGINS", []string{"*"}),
+		RedirectAllowlist:    csvOrDefault("REDIRECT_ALLOWLIST", defaultRedirects),
+		FrontendURL:          envOrDefault("FRONTEND_URL", "https://example.com"),
+		NodeID:               envOrDefault("NODE_ID", ""),
 
 		RedisURL:      strings.TrimSpace(os.Getenv("REDIS_URL")),
 		RedisPassword: strings.TrimSpace(os.Getenv("REDIS_PASSWORD")),
@@ -291,8 +294,13 @@ func Load() (*Config, error) {
 		cfg.TransportTokenSecret = hex.EncodeToString(mac.Sum(nil))
 	}
 
+	railwayDomain := strings.TrimSpace(os.Getenv("RAILWAY_PUBLIC_DOMAIN"))
+	// Public Railway ingress terminates connections at an edge proxy. The
+	// immediate peer alone cannot identify an OAuth or webhook client.
+	if railwayDomain != "" && (!strings.EqualFold(cfg.ProxyHeader, "X-Real-IP") || len(cfg.TrustedProxyIPs) == 0) {
+		return nil, fmt.Errorf("Railway public ingress requires PROXY_HEADER=X-Real-IP and TRUSTED_PROXY_IPS set to the verified upstream proxy addresses")
+	}
 	if cfg.PublicBaseURL == "" {
-		railwayDomain := strings.TrimSpace(os.Getenv("RAILWAY_PUBLIC_DOMAIN"))
 		if railwayDomain != "" {
 			cfg.PublicBaseURL = "https://" + railwayDomain
 		} else {
@@ -354,7 +362,36 @@ func Load() (*Config, error) {
 	return cfg, nil
 }
 
+// IngressBaseURL is the public webhook origin used for new and rotated URLs.
+func (c *Config) IngressBaseURL() string {
+	if c.PublicIngressBaseURL != "" {
+		return c.PublicIngressBaseURL
+	}
+	return c.PublicBaseURL
+}
+
+// IngressHostname returns an empty string for single-origin installations.
+func (c *Config) IngressHostname() (string, error) {
+	if c.PublicIngressBaseURL == "" {
+		return "", nil
+	}
+	u, err := url.Parse(c.PublicIngressBaseURL)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
+		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || strings.Contains(c.PublicIngressBaseURL, "#") {
+		return "", fmt.Errorf("PUBLIC_INGRESS_BASE_URL must be an HTTPS origin with no credentials, path, query or fragment")
+	}
+	base, err := url.Parse(c.PublicBaseURL)
+	host := strings.TrimSuffix(u.Hostname(), ".")
+	if err != nil || host == "" || strings.EqualFold(host, strings.TrimSuffix(base.Hostname(), ".")) {
+		return "", fmt.Errorf("PUBLIC_INGRESS_BASE_URL requires a separate hostname from PUBLIC_BASE_URL")
+	}
+	return host, nil
+}
+
 func (c *Config) Validate() error {
+	if _, err := c.IngressHostname(); err != nil {
+		return err
+	}
 	if c.JWTSigningKey == "" {
 		return fmt.Errorf("JWT_SIGNING_KEY is required")
 	}

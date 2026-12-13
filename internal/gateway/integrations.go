@@ -315,7 +315,7 @@ func (h *Handler) CreateIntegrationRoute(c fiber.Ctx) error {
 		return routePersistenceFailure(c, routeID, "Creation was not confirmed. Check this route ID and delete any remaining route before retrying.", !removed)
 	}
 
-	publicURL := integrationPublicURL(h.cfg.PublicBaseURL, routeID, plainToken)
+	publicURL := integrationPublicURL(h.cfg.IngressBaseURL(), routeID, plainToken)
 	return c.Status(fiber.StatusCreated).JSON(fiber.Map{
 		"route":       integrationRouteResponse(*route),
 		"public_url":  publicURL,
@@ -691,12 +691,18 @@ func (h *Handler) RotateIntegrationRouteToken(c fiber.Ctx) error {
 		if r.OwnerUID != principal.UID {
 			return ErrRouteForbidden
 		}
-		if r.TokenCurrentHash != "" && graceSeconds > 0 {
+		// Never let rotation extend the old token's original lifetime. Use
+		// the current store record so concurrent rotations cannot revive it.
+		r.TokenPreviousHash = ""
+		r.TokenPreviousExpiresAt = ""
+		expiry, parseErr := time.Parse(time.RFC3339, r.TokenExpiresAt)
+		if r.TokenCurrentHash != "" && graceSeconds > 0 && parseErr == nil && now.Before(expiry) {
+			graceEnd := now.Add(time.Duration(graceSeconds) * time.Second)
+			if expiry.Before(graceEnd) {
+				graceEnd = expiry
+			}
 			r.TokenPreviousHash = r.TokenCurrentHash
-			r.TokenPreviousExpiresAt = now.Add(time.Duration(graceSeconds) * time.Second).Format(time.RFC3339)
-		} else {
-			r.TokenPreviousHash = ""
-			r.TokenPreviousExpiresAt = ""
+			r.TokenPreviousExpiresAt = graceEnd.Format(time.RFC3339)
 		}
 		r.TokenCurrentHash = newHash
 		r.TokenExpiresAt = now.AddDate(0, 0, r.TokenMaxAgeDays).Format(time.RFC3339)
@@ -722,7 +728,7 @@ func (h *Handler) RotateIntegrationRouteToken(c fiber.Ctx) error {
 
 	resp := fiber.Map{
 		"route_id":         routeID,
-		"public_url":       integrationPublicURL(h.cfg.PublicBaseURL, routeID, newPlainToken),
+		"public_url":       integrationPublicURL(h.cfg.IngressBaseURL(), routeID, newPlainToken),
 		"route_token":      newPlainToken,
 		"token_expires_at": updated.TokenExpiresAt,
 	}

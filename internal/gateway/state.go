@@ -176,6 +176,14 @@ type Handler struct {
 	// disconnects, waking any device-events SSE streams to re-check state.
 	deviceStateNotify chan struct{}
 
+	// One shared device bus subscription while any device SSE listeners
+	// are present. Stream counts and the active context are guarded by mu.
+	deviceStreamsByUID map[string]int
+	deviceStreamCount  int
+	deviceBusWake      chan struct{}
+	deviceBusCtx       context.Context
+	deviceBusCancel    context.CancelFunc
+
 	// attemptNonce, when set, replaces the random per-reservation-attempt
 	// nonce (review hardening round 5, P1 #4). Tests only.
 	attemptNonce func() string
@@ -453,6 +461,8 @@ func NewHandlerWithOptions(cfg *config.Config, opts HandlerOptions) *Handler {
 		transportTokenIssuer:        transportTokenIssuer,
 		transportTokenTTL:           transportTokenTTL,
 		deviceStateNotify:           make(chan struct{}),
+		deviceStreamsByUID:          make(map[string]int),
+		deviceBusWake:               make(chan struct{}, 1),
 		done:                        make(chan struct{}),
 	}
 
@@ -475,6 +485,7 @@ func NewHandlerWithOptions(cfg *config.Config, opts HandlerOptions) *Handler {
 	h.startCancelDeadlineWorker()
 	h.startAgentRelaySubscriber()
 	h.startAgentEvictSubscriber()
+	h.goAgentWork(h.runDeviceEventSubscriber)
 	return h
 }
 
@@ -625,11 +636,7 @@ func (h *Handler) sweepStaleSessions(now time.Time) {
 // notifyDeviceStateChange wakes all local device-events SSE listeners and
 // publishes to the bus so listeners on other nodes are woken too.
 func (h *Handler) notifyDeviceStateChange() {
-	h.mu.Lock()
-	ch := h.deviceStateNotify
-	h.deviceStateNotify = make(chan struct{})
-	h.mu.Unlock()
-	close(ch)
+	h.wakeDeviceStreams()
 	pubCtx, pubCancel := context.WithTimeout(context.Background(), deviceBusPublishTimeout)
 	defer pubCancel()
 	if err := h.bus.PublishDeviceEvent(pubCtx); err != nil {

@@ -12,37 +12,37 @@ func TestIngressRateLimiterRouteLimit(t *testing.T) {
 	limiter := NewIngressRateLimiter(100, 100, 2, time.Minute)
 	app := newIngressLimiterTestApp(limiter)
 
-	mustStatus(t, app, "/integrations/route-a/token-a", fiber.StatusNoContent)
-	mustStatus(t, app, "/integrations/route-a/token-a", fiber.StatusNoContent)
-	mustStatus(t, app, "/integrations/route-a/token-a", fiber.StatusTooManyRequests)
-	mustStatus(t, app, "/integrations/route-b/token-b", fiber.StatusNoContent)
+	mustStatus(t, app, "/integrations/rt_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/token-a", fiber.StatusNoContent)
+	mustStatus(t, app, "/integrations/rt_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/token-a", fiber.StatusNoContent)
+	mustStatus(t, app, "/integrations/rt_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/token-a", fiber.StatusTooManyRequests)
+	mustStatus(t, app, "/integrations/rt_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/token-b", fiber.StatusNoContent)
 }
 
 func TestIngressRateLimiterIPLimit(t *testing.T) {
 	limiter := NewIngressRateLimiter(100, 2, 100, time.Minute)
 	app := newIngressLimiterTestApp(limiter)
 
-	mustStatus(t, app, "/integrations/route-a/token-a", fiber.StatusNoContent)
-	mustStatus(t, app, "/integrations/route-b/token-b", fiber.StatusNoContent)
-	mustStatus(t, app, "/integrations/route-c/token-c", fiber.StatusTooManyRequests)
+	mustStatus(t, app, "/integrations/rt_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/token-a", fiber.StatusNoContent)
+	mustStatus(t, app, "/integrations/rt_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/token-b", fiber.StatusNoContent)
+	mustStatus(t, app, "/integrations/rt_cccccccccccccccccccccccccccccccc/token-c", fiber.StatusTooManyRequests)
 }
 
 func TestIngressRateLimiterGlobalLimit(t *testing.T) {
 	limiter := NewIngressRateLimiter(2, 100, 100, time.Minute)
 	app := newIngressLimiterTestApp(limiter)
 
-	mustStatus(t, app, "/integrations/route-a/token-a", fiber.StatusNoContent)
-	mustStatus(t, app, "/integrations/route-b/token-b", fiber.StatusNoContent)
-	mustStatus(t, app, "/integrations/route-c/token-c", fiber.StatusTooManyRequests)
+	mustStatus(t, app, "/integrations/rt_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/token-a", fiber.StatusNoContent)
+	mustStatus(t, app, "/integrations/rt_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/token-b", fiber.StatusNoContent)
+	mustStatus(t, app, "/integrations/rt_cccccccccccccccccccccccccccccccc/token-c", fiber.StatusTooManyRequests)
 }
 
 func newIngressLimiterTestApp(limiter *IngressRateLimiter) *fiber.App {
 	app := fiber.New()
 	app.All(
 		"/integrations/:route_id/:route_token",
-		limiter.GlobalMiddleware(),
 		limiter.IPMiddleware(),
 		limiter.RouteMiddleware(),
+		limiter.GlobalMiddleware(),
 		func(c fiber.Ctx) error {
 			return c.SendStatus(fiber.StatusNoContent)
 		},

@@ -44,7 +44,17 @@ For a persistent configuration, copy [`.env.example`](./.env.example) to `.env` 
 4. Point DNS at the host, replace the sample domain in the [Caddy example](./docs/Caddyfile.example) and open ports 80 and 443. Keep port 8080 on loopback. Caddy overwrites `X-Real-IP` with the direct client address so each client gets its own quota. It also streams SSE and forwards WebSockets.
 5. Check `/readyz`, sign in, reconnect an agent and open an encrypted session before directing clients to the new host.
 
+## Webhook isolation and limits
+
+For public deployments, point a separate HTTPS hostname at the same gateway and preserve the original HTTP Host. Set `PUBLIC_INGRESS_BASE_URL=https://hooks.example.com`. Use the URL returned by creation or token rotation. Keep the console, OAuth callbacks and authenticated tunnel connection on `PUBLIC_BASE_URL`. Only webhook paths and health checks are served on the dedicated hostname. Existing server callbacks and cross-origin Web Chat requests to the original hostname remain supported. Include the new hostname in your widget site's CSP `connect-src` when switching URLs.
+
+Webhook responses are sandboxed. JSON, plain text, event streams, form data and supported raster images retain their media type. Active, unknown or ambiguous content types, including HTML, JavaScript, SVG and XML, are delivered as binary attachments. The gateway rejects service worker requests and owns browser security headers. Token rotation never extends the old token's expiration.
+
+Tunnel activation and deactivation accept up to 100 route IDs per batch and 64 KiB per control message. Device-event streams share one subscription per instance, with limits of 8 streams per user and 512 per instance. A full gateway returns HTTP 429 for additional streams. Console sign-out requests refresh-token revocation and clears local state even when offline. Existing access tokens expire normally.
+
 ## Deploy to Railway
+
+With `RAILWAY_PUBLIC_DOMAIN` set, startup requires `PROXY_HEADER=X-Real-IP` and `TRUSTED_PROXY_IPS` containing only the verified immediate proxy addresses or their dedicated subnets. [Railway's edge supplies the client IP](https://docs.railway.com/networking/public-networking/specs-and-limits). Confirm the peer addresses for your deployment before enabling trust. Never use a catch-all CIDR. Verify two different clients receive separate OAuth quotas after a proxy change. The same settings apply when you override `PUBLIC_BASE_URL`.
 
 Use the included Dockerfile and Railway configuration. Configure the signing key, public authentication, origins and redirects in Railway. The public URL is inferred from `RAILWAY_PUBLIC_DOMAIN` unless you specify `PUBLIC_BASE_URL`. Attach private Redis and set `STATE_BACKEND=redis` and `REDIS_URL` for shared or persistent state.
 

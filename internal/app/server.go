@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"strings"
 	"time"
 
@@ -47,6 +48,10 @@ func newContextBoundGatewayRedisClient(base *redis.Client) *redis.Client {
 }
 
 func NewWithGatewayOptions(cfg *config.Config, gatewayOpts gateway.HandlerOptions) (*fiber.App, error) {
+	ingressHost, err := cfg.IngressHostname()
+	if err != nil {
+		return nil, err
+	}
 	jwtManager, err := jwt.NewGatewayManager(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("jwt init: %w", err)
@@ -208,6 +213,7 @@ func NewWithGatewayOptions(cfg *config.Config, gatewayOpts gateway.HandlerOption
 	)
 
 	app := fiber.New(fiber.Config{
+		Immutable:          true,
 		ProxyHeader:        cfg.ProxyHeader,
 		TrustProxy:         cfg.ProxyHeader != "" && len(cfg.TrustedProxyIPs) > 0,
 		TrustProxyConfig:   fiber.TrustProxyConfig{Proxies: cfg.TrustedProxyIPs},
@@ -233,6 +239,32 @@ func NewWithGatewayOptions(cfg *config.Config, gatewayOpts gateway.HandlerOption
 	requestBarrier := installHTTPConnectionBarrier(app.Server())
 
 	app.Use(recover.New())
+	app.Use("/integrations", gateway.PublicIngressSecurityHeaders)
+	if ingressHost != "" {
+		app.Use(func(c fiber.Ctx) error {
+			// Keep OAuth and the console off the dedicated webhook origin.
+			// Use the actual HTTP Host, independent of forwarded host headers.
+			host := string(c.Request().Header.Host())
+			if name, _, err := net.SplitHostPort(host); err == nil {
+				host = name
+			}
+			onIngress := strings.EqualFold(strings.TrimSuffix(strings.Trim(host, "[]"), "."), ingressHost)
+			if shouldBypassGlobalCORS(c) {
+				// Existing webhook clients and Web Chat widgets retain their
+				// original URLs. Keep browser navigations and subresources off
+				// the API host. The response policy applies on both hosts even
+				// when a client omits Fetch Metadata.
+				mode, dest := c.Get("Sec-Fetch-Mode"), c.Get("Sec-Fetch-Dest")
+				webChat := mode == "cors" && c.Get("Origin") != "" && (dest == "empty" || dest == "")
+				if !onIngress && (mode != "" || dest != "") && !webChat {
+					return c.SendStatus(fiber.StatusNotFound)
+				}
+			} else if onIngress && c.Path() != "/readyz" && c.Path() != "/healthz" {
+				return c.SendStatus(fiber.StatusNotFound)
+			}
+			return c.Next()
+		})
+	}
 
 	allowCredentials := true
 	for _, origin := range cfg.AllowOrigins {
@@ -335,9 +367,9 @@ func NewWithGatewayOptions(cfg *config.Config, gatewayOpts gateway.HandlerOption
 
 	app.All(
 		"/integrations/:route_id/:route_token",
-		ingressLimiter.GlobalMiddleware(),
 		ingressLimiter.IPMiddleware(),
 		ingressLimiter.RouteMiddleware(),
+		ingressLimiter.GlobalMiddleware(),
 		gatewayHandler.HandlePublicIngress,
 	)
 
@@ -371,5 +403,7 @@ func NewWithGatewayOptions(cfg *config.Config, gatewayOpts gateway.HandlerOption
 }
 
 func shouldBypassGlobalCORS(c fiber.Ctx) bool {
-	return strings.HasPrefix(c.Path(), "/integrations/")
+	const prefix = "/integrations/"
+	path := c.Path()
+	return len(path) >= len(prefix) && strings.EqualFold(path[:len(prefix)], prefix)
 }

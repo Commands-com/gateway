@@ -404,7 +404,9 @@ func (h *Handler) RequireIntegrationTunnelUpgrade(c fiber.Ctx) error {
 }
 
 func (h *Handler) IntegrationTunnelWebSocket() fiber.Handler {
-	return websocket.New(h.handleTunnelConnect, websocket.Config{EnableCompression: true})
+	// The read limit must bound application bytes, including control frames.
+	// Do not negotiate per-message compression on this socket.
+	return websocket.New(h.handleTunnelConnect, websocket.Config{})
 }
 
 func (h *Handler) handleTunnelConnect(c *websocket.Conn) {
@@ -620,7 +622,6 @@ func (h *Handler) handleTunnelConnect(c *websocket.Conn) {
 	// Base64-encoded payloads up to 10 MB (the max integration body size)
 	// plus JSON framing overhead. Base64 inflates ~33%, so 16 MB covers the
 	// worst case.
-	const maxTunnelFrameSize = 16 * 1024 * 1024 // 16 MB
 	c.SetReadLimit(maxTunnelFrameSize)
 
 	_ = c.SetReadDeadline(time.Now().Add(wsReadDeadline))
@@ -724,19 +725,28 @@ func (h *Handler) handleTunnelFrame(ctx context.Context, tc *tunnelConn, payload
 			return
 		}
 	}
-	var frame map[string]any
-	if err := json.Unmarshal(payload, &frame); err != nil {
-		_ = tc.writeJSON(map[string]any{"type": "tunnel.error", "error": "invalid_json"})
+	frame, err := decodeTunnelFrame(payload)
+	if err != nil {
+		_ = tc.writeJSONContext(ctx, map[string]any{"type": "tunnel.error", "error": err.Error()})
 		return
 	}
 
-	switch firstStringMap(frame, "type") {
-	case "tunnel.activate":
-		h.handleTunnelActivate(ctx, tc, frame)
-	case "tunnel.deactivate":
-		h.handleTunnelDeactivate(ctx, tc, frame)
+	switch frame.Type {
+	case "tunnel.activate", "tunnel.deactivate":
+		ids, err := decodeTunnelRoutes(ctx, frame.Routes)
+		if err != nil {
+			if ctx.Err() == nil {
+				_ = tc.writeJSONContext(ctx, map[string]any{"type": "tunnel.error", "request_id": frame.RequestID, "error": "invalid_routes"})
+			}
+			return
+		}
+		if frame.Type == "tunnel.activate" {
+			h.handleTunnelActivate(ctx, tc, frame.RequestID, ids)
+		} else {
+			h.handleTunnelDeactivate(ctx, tc, frame.RequestID, ids)
+		}
 	case "tunnel.response":
-		h.handleTunnelResponse(ctx, tc, frame)
+		h.handleTunnelResponse(tc, frame.RequestID, frame.response())
 	case "ping", "heartbeat":
 		return
 	default:
@@ -1066,33 +1076,23 @@ func (h *Handler) handleBusTunnelRequest(tc *tunnelConn, req TunnelRequestMessag
 	}
 }
 
-func (h *Handler) handleTunnelActivate(ctx context.Context, tc *tunnelConn, frame map[string]any) {
-	requestID := firstStringMap(frame, "request_id")
+func (h *Handler) handleTunnelActivate(ctx context.Context, tc *tunnelConn, requestID string, routeIDs []string) {
 	if requestID == "" {
 		requestID = "act_" + uuid.New().String()[:8]
 	}
 
-	routesRaw, ok := frame["routes"].([]any)
-	if !ok || len(routesRaw) == 0 {
-		_ = tc.writeJSON(map[string]any{"type": "tunnel.activate.result", "request_id": requestID, "results": []any{}})
-		return
-	}
-
 	now := time.Now().UTC().Format(time.RFC3339)
-	results := make([]map[string]any, 0, len(routesRaw))
+	results := make([]map[string]any, 0, len(routeIDs))
 
-	for _, rawRoute := range routesRaw {
-		routeID := ""
-		switch value := rawRoute.(type) {
-		case string:
-			routeID = strings.TrimSpace(value)
-		case map[string]any:
-			routeID = firstStringMap(value, "route_id")
-		}
-		if routeID == "" {
-			continue
+	for _, routeID := range routeIDs {
+		if ctx.Err() != nil || tc.draining.Load() {
+			return
 		}
 		unlockGeneration := h.lockRouteGeneration(routeID)
+		if ctx.Err() != nil || tc.draining.Load() {
+			unlockGeneration()
+			return
+		}
 
 		activation := "clean"
 		var supersededTunnel *tunnelConn
@@ -1261,39 +1261,29 @@ func (h *Handler) handleTunnelActivate(ctx context.Context, tc *tunnelConn, fram
 		results = append(results, result)
 	}
 
-	_ = tc.writeJSON(map[string]any{
+	_ = tc.writeJSONContext(ctx, map[string]any{
 		"type":       "tunnel.activate.result",
 		"request_id": requestID,
 		"results":    results,
 	})
 }
 
-func (h *Handler) handleTunnelDeactivate(ctx context.Context, tc *tunnelConn, frame map[string]any) {
-	requestID := firstStringMap(frame, "request_id")
+func (h *Handler) handleTunnelDeactivate(ctx context.Context, tc *tunnelConn, requestID string, routeIDs []string) {
 	if requestID == "" {
 		requestID = "deact_" + uuid.New().String()[:8]
 	}
 
-	routesRaw, ok := frame["routes"].([]any)
-	if !ok || len(routesRaw) == 0 {
-		_ = tc.writeJSON(map[string]any{"type": "tunnel.deactivate.result", "request_id": requestID, "results": []any{}})
-		return
-	}
-
 	now := time.Now().UTC().Format(time.RFC3339)
-	results := make([]map[string]any, 0, len(routesRaw))
-	for _, rawRoute := range routesRaw {
-		routeID := ""
-		switch value := rawRoute.(type) {
-		case string:
-			routeID = strings.TrimSpace(value)
-		case map[string]any:
-			routeID = firstStringMap(value, "route_id")
-		}
-		if routeID == "" {
-			continue
+	results := make([]map[string]any, 0, len(routeIDs))
+	for _, routeID := range routeIDs {
+		if ctx.Err() != nil || tc.draining.Load() {
+			return
 		}
 		unlockGeneration := h.lockRouteGeneration(routeID)
+		if ctx.Err() != nil || tc.draining.Load() {
+			unlockGeneration()
+			return
+		}
 		h.mu.RLock()
 		activationToken := tc.routeActivationTokenLocked(routeID)
 		h.mu.RUnlock()
@@ -1336,53 +1326,17 @@ func (h *Handler) handleTunnelDeactivate(ctx context.Context, tc *tunnelConn, fr
 		unlockGeneration()
 	}
 
-	_ = tc.writeJSON(map[string]any{
+	_ = tc.writeJSONContext(ctx, map[string]any{
 		"type":       "tunnel.deactivate.result",
 		"request_id": requestID,
 		"results":    results,
 	})
 }
 
-func (h *Handler) handleTunnelResponse(ctx context.Context, tc *tunnelConn, frame map[string]any) {
-	requestID := firstStringMap(frame, "request_id")
+func (h *Handler) handleTunnelResponse(tc *tunnelConn, requestID string, resp *tunnelResponse) {
 	if requestID == "" {
 		return
 	}
-
-	status := 200
-	switch rawStatus := frame["status"].(type) {
-	case float64:
-		status = int(rawStatus)
-	case int:
-		status = rawStatus
-	case int32:
-		status = int(rawStatus)
-	case int64:
-		status = int(rawStatus)
-	}
-
-	headers := make([][]string, 0)
-	if rawHeaders, ok := frame["headers"].([]any); ok {
-		for _, rawHeader := range rawHeaders {
-			pair, ok := rawHeader.([]any)
-			if !ok || len(pair) != 2 {
-				continue
-			}
-			key, _ := pair[0].(string)
-			value, _ := pair[1].(string)
-			if strings.TrimSpace(key) == "" {
-				continue
-			}
-			headers = append(headers, []string{key, value})
-		}
-	}
-
-	resp := &tunnelResponse{
-		Status:     status,
-		Headers:    headers,
-		BodyBase64: firstStringMap(frame, "body_base64"),
-	}
-
 	h.mu.Lock()
 	if current, ok := h.tunnelConns[tc.deviceID]; !ok || current != tc {
 		h.mu.Unlock()

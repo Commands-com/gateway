@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"log/slog"
 	"sort"
 	"strings"
 	"time"
@@ -193,16 +192,24 @@ func (h *Handler) ListDevices(c fiber.Ctx) error {
 
 func (h *Handler) GetDeviceEvents(c fiber.Ctx) error {
 	principal := auth.PrincipalFromContext(c)
-	if principal == nil {
+	if principal == nil || strings.TrimSpace(principal.UID) == "" {
 		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "unauthorized"})
 	}
 	lifecycleCtx, finish, admitted := h.beginSSEWork(c.RequestCtx().Conn())
 	if !admitted {
 		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "gateway_shutting_down"})
 	}
+	// The stream outlives Fiber's request buffers. Only retain owned strings.
+	uid, email := strings.Clone(principal.UID), strings.Clone(principal.Email)
+	release := h.reserveDeviceStream(lifecycleCtx, uid)
+	if release == nil {
+		finish()
+		return c.Status(fiber.StatusTooManyRequests).JSON(fiber.Map{"error": "too_many_subscribers"})
+	}
 	handedOff := false
 	defer func() {
 		if !handedOff {
+			release()
 			finish()
 		}
 	}()
@@ -214,6 +221,7 @@ func (h *Handler) GetDeviceEvents(c fiber.Ctx) error {
 
 	err := c.SendStreamWriter(func(w *bufio.Writer) {
 		defer finish()
+		defer release()
 		select {
 		case <-lifecycleCtx.Done():
 			return
@@ -221,17 +229,6 @@ func (h *Handler) GetDeviceEvents(c fiber.Ctx) error {
 		}
 		if err := writeSSEComment(w, "connected"); err != nil {
 			return
-		}
-
-		// Subscribe to bus device events for cross-node wakeups.
-		busCh := make(chan struct{}, 1)
-		busCtx, busCancel := context.WithCancel(lifecycleCtx)
-		defer busCancel()
-		unsubBus, err := h.bus.SubscribeDeviceEvents(busCtx, busCh)
-		if err != nil {
-			slog.Warn("device-events: failed to subscribe to bus", "err", err)
-		} else {
-			defer unsubBus()
 		}
 
 		last := make(map[string]string)
@@ -260,42 +257,27 @@ func (h *Handler) GetDeviceEvents(c fiber.Ctx) error {
 			return nil
 		}
 
-		initial, listErr := h.listVisibleDeviceSummaries(lifecycleCtx, principal.UID, principal.Email)
-		if listErr != nil {
-			return
-		}
-		if err := sendSnapshot(initial); err != nil {
-			return
-		}
-
 		heartbeat := time.NewTicker(30 * time.Second)
 		defer heartbeat.Stop()
-
 		for {
-			// Grab the current notification channel under read lock.
+			// Capture the notification BEFORE reading. A change during a slow
+			// snapshot or write must trigger another read without a 30s delay.
 			h.mu.RLock()
 			notify := h.deviceStateNotify
 			h.mu.RUnlock()
-
+			items, listErr := h.listVisibleDeviceSummaries(lifecycleCtx, uid, email)
+			if listErr != nil || sendSnapshot(items) != nil {
+				return
+			}
 			select {
 			case <-lifecycleCtx.Done():
 				return
 			case <-notify:
-				// Local agent connected or disconnected.
-			case <-busCh:
-				// Remote node device state change.
 			case <-heartbeat.C:
 			case <-h.done:
 				return
 			}
 			if err := writeSSEComment(w, "heartbeat"); err != nil {
-				return
-			}
-			next, listErr := h.listVisibleDeviceSummaries(lifecycleCtx, principal.UID, principal.Email)
-			if listErr != nil {
-				return
-			}
-			if err := sendSnapshot(next); err != nil {
 				return
 			}
 		}

@@ -153,10 +153,54 @@ function authFixture(fetch) {
  delayed.resolve(response(401));assert.equal((await slow).status,200);assert.equal(rotations,1);
 }
 {
- const pending=deferred();const f=authFixture(()=>pending.promise);
- const refreshing=f.A.refreshAccessToken();f.A.logout();pending.resolve(response(200,tokens(1)));
+ const pending=deferred(), revocations=[];
+ const f=authFixture((url,opts)=>{
+  if(url.endsWith('/oauth/token')) return pending.promise;
+  revocations.push({url,opts});
+  return Promise.resolve(response(200));
+ });
+ const refreshing=f.A.refreshAccessToken();f.A.logout();
+ assert.equal(f.A.tokens,null);
+ assert.equal(f.storage.has('gw_console_auth'),false);
+ assert.equal(revocations.length,1);
+ pending.resolve(response(200,tokens(1)));
  assert.equal(await refreshing,false);assert.equal(f.A.tokens,null);
  assert.equal(f.storage.has('gw_console_auth'),false);assert.equal(f.A.refreshAttempt,null);
+ assert.deepEqual(revocations.map(r=>r.opts.body.get('token')),['refresh-0','refresh-1']);
+ for (const {url,opts} of revocations) {
+  assert.equal(url,'https://fixture.invalid/oauth/token/revoke');
+  assert.equal(opts.method,'POST');
+  assert.equal(opts.body.get('token_type_hint'),'refresh_token');
+  assert.equal(opts.keepalive,true);
+  assert.equal(opts.redirect,'error');
+ }
+}
+{
+ const attempts=[];
+ const f=authFixture(async(url,opts)=>{
+  if(url.endsWith('/oauth/token')) return response(200,tokens(1));
+  attempts.push(opts.body.get('token'));
+  throw new Error('offline');
+ });
+ assert(await f.A.refreshAccessToken());
+ f.A.logout();
+ assert.deepEqual(attempts,['refresh-1']);
+ assert.equal(f.storage.has('gw_console_auth'),false);
+ assert.equal(f.context.location.href,'https://fixture.invalid/console');
+}
+{
+ const f=fixture();
+ f.context.atob=atob; // Strict browser behavior, unlike Buffer.from(..., 'base64').
+ vm.runInContext('App.init = () => {};', f.context);
+ const name='Zoë 🧑🏾‍💻';
+ const payload=Buffer.from(JSON.stringify({name,sub:'id'})).toString('base64url');
+ assert(payload.includes('-') && payload.includes('_'));
+ f.A.tokens={access_token:'header.'+payload+'.signature'};
+ f.A.showApp();
+ assert.equal(f.element('#user-display').textContent,name);
+ f.A.tokens={access_token:'bad-token'};
+ f.A.showApp();
+ assert.equal(f.element('#user-display').textContent,'');
 }
 for(const outcome of ['success','failure','network-error']) {
  const pending=deferred();
@@ -171,16 +215,25 @@ for(const outcome of ['success','failure','network-error']) {
  assert.equal(f.context.location.href,undefined);
 }
 for(const status of [200,401]) {
- const pending=deferred();let calls=0;const f=authFixture(()=>{calls++;return pending.promise;});
+ const pending=deferred();let calls=0;const f=authFixture(url=>{
+  if(url.endsWith('/oauth/token/revoke')) return response(200);
+  calls++;return pending.promise;
+ });
  const request=f.A.apiFetch('/protected');f.A.logout();pending.resolve(response(status));
  await assert.rejects(request,error=>error.name==='AbortError');assert.equal(calls,1);
  assert.equal(f.A.tokens,null);
 }
 {
- const pending=deferred();const f=authFixture(()=>pending.promise);
+ const pending=deferred(), revoked=[];
+ const f=authFixture((url,opts)=>{
+  if(url.endsWith('/oauth/token')) return pending.promise;
+  revoked.push(opts.body.get('token'));
+  return response(200);
+ });
  f.storage.set('gw_console_pkce','synthetic-verifier');const login=f.A.exchangeCode('synthetic-code');
  f.A.logout();pending.resolve(response(200,tokens('stale-login')));
  assert.equal(await login,false);assert.equal(f.A.tokens,null);assert.equal(f.storage.has('gw_console_auth'),false);
+ assert.deepEqual(revoked,['refresh-0','refresh-stale-login']);
 }
 for(const reply of [response(400),response(200,{access_token:'missing-rotated-refresh'})]) {
  const f=authFixture(async()=>reply);let disposed=false;const key=new Uint8Array(32).fill(7);

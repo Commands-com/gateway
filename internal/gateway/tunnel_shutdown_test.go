@@ -561,7 +561,7 @@ func TestTunnelReconnectDrainsActivationCommittedByAdmittedFrame(t *testing.T) {
 	const (
 		deviceID = "drain-activation-device"
 		ownerUID = "drain-activation-owner"
-		routeID  = "route_drain_activation"
+		routeID  = "rt_0123456789abcdef0123456789abcdef"
 	)
 	if err := base.SaveDevice(context.Background(), deviceRecord{DeviceID: deviceID, OwnerUID: ownerUID}); err != nil {
 		t.Fatal(err)

@@ -455,7 +455,6 @@ const Auth = {
         method: 'POST',
         body: params,
       });
-      if (generation !== this.generation) return false;
       if (!r.ok) {
         const err = await r.json().catch(() => ({}));
         if (generation !== this.generation) return false;
@@ -463,7 +462,10 @@ const Auth = {
         return false;
       }
       const tokens = await r.json();
-      if (generation !== this.generation) return false;
+      if (generation !== this.generation) {
+        this.revokeRefreshToken(tokens?.refresh_token);
+        return false;
+      }
       this.tokens = tokens;
       sessionStorage.setItem(STORAGE_KEY, JSON.stringify(this.tokens));
       return true;
@@ -488,10 +490,15 @@ const Auth = {
       try {
         const params = new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refreshToken });
         const r = await fetch(OAUTH + '/token', { method: 'POST', body: params });
-        if (generation !== this.generation) return false;
-        if (!r.ok) { this.logout(); return false; }
+        if (!r.ok) {
+          if (generation === this.generation) this.logout();
+          return false;
+        }
         const data = await r.json();
-        if (generation !== this.generation) return false;
+        if (generation !== this.generation) {
+          this.revokeRefreshToken(data?.refresh_token);
+          return false;
+        }
         if (!data || typeof data.access_token !== 'string' || !data.access_token.trim() ||
             typeof data.refresh_token !== 'string' || !data.refresh_token.trim()) {
           this.logout(); return false;
@@ -547,19 +554,38 @@ const Auth = {
     $('#login-screen').style.display = 'none';
     $('#app-screen').style.display = 'block';
     const payload = this.tokens?.access_token?.split('.')[1];
+    const display = $('#user-display');
+    display.textContent = '';
     if (payload) {
       try {
-        const claims = JSON.parse(atob(payload));
-        $('#user-display').textContent = claims.email || claims.display_name || claims.sub || '';
-      } catch (e) { $('#user-display').textContent = ''; }
+        // JWT segments are unpadded base64url and the claims are UTF-8.
+        const base64 = payload.replace(/-/g, '+').replace(/_/g, '/');
+        const bytes = b64decode(base64.padEnd(Math.ceil(base64.length / 4) * 4, '='));
+        const claims = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+        display.textContent = claims.email || claims.name || claims.sub || '';
+      } catch { /* Display only. The gateway validates tokens. */ }
     }
     App.init();
   },
 
+  async revokeRefreshToken(token) {
+    if (typeof token !== 'string' || !token.trim()) return;
+    try {
+      // The gateway can revoke the whole family using a recently rotated token.
+      // Keep the POST alive across navigation and never follow a redirect with it.
+      await fetch(OAUTH + '/token/revoke', {
+        method: 'POST', keepalive: true, redirect: 'error',
+        body: new URLSearchParams({ token, token_type_hint: 'refresh_token' }),
+      });
+    } catch { /* Local sign-out must still complete offline. */ }
+  },
+
   logout() {
+    const refreshToken = this.tokens?.refresh_token;
     this.generation++;
     this.refreshAttempt = null;
     this.tokens = null;
+    this.revokeRefreshToken(refreshToken);
     sessionStorage.removeItem(STORAGE_KEY);
     sessionStorage.removeItem(PKCE_KEY);
     Devices.stopSSE();

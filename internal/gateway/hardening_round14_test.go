@@ -293,7 +293,7 @@ func TestTunnelRequestDedupSurvivesAmbiguousWriteAndFastResponse(t *testing.T) {
 	if got := writes.Load(); got != 1 {
 		t.Fatalf("ambiguous socket write replayed: writes=%d", got)
 	}
-	h.handleTunnelResponse(context.Background(), tc, map[string]any{"request_id": req.RequestID, "status": 200})
+	h.handleTunnelResponse(tc, req.RequestID, &tunnelResponse{Status: 200})
 	h.handleBusTunnelRequest(tc, req)
 	if got := writes.Load(); got != 1 {
 		t.Fatalf("fast response removed dedup guard: writes=%d", got)

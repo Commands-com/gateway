@@ -124,15 +124,13 @@ func TestIngressRelaysThroughActiveTunnel(t *testing.T) {
 
 	h.tunnelWriteFn = func(_ context.Context, conn *tunnelConn, frame map[string]any) error {
 		requestID := firstStringMap(frame, "request_id")
-		h.handleTunnelResponse(context.Background(), conn, map[string]any{
-			"type":       "tunnel.response",
-			"request_id": requestID,
-			"status":     201,
-			"headers": []any{
-				[]any{"Content-Type", "text/plain"},
-				[]any{"X-Relay", "ok"},
+		h.handleTunnelResponse(conn, requestID, &tunnelResponse{
+			Status: 201,
+			Headers: [][]string{
+				{"Content-Type", "text/plain"},
+				{"X-Relay", "ok"},
 			},
-			"body_base64": base64.StdEncoding.EncodeToString([]byte("relayed")),
+			BodyBase64: base64.StdEncoding.EncodeToString([]byte("relayed")),
 		})
 		return nil
 	}
@@ -900,16 +898,14 @@ func TestIngressAppliesGatewayCORSHeadersToTunnelResponses(t *testing.T) {
 
 	h.tunnelWriteFn = func(_ context.Context, conn *tunnelConn, frame map[string]any) error {
 		requestID := firstStringMap(frame, "request_id")
-		h.handleTunnelResponse(context.Background(), conn, map[string]any{
-			"type":       "tunnel.response",
-			"request_id": requestID,
-			"status":     200,
-			"headers": []any{
-				[]any{"Content-Type", "application/json"},
-				[]any{"Access-Control-Allow-Origin", "https://malicious.example"},
-				[]any{"Vary", "Accept-Encoding"},
+		h.handleTunnelResponse(conn, requestID, &tunnelResponse{
+			Status: 200,
+			Headers: [][]string{
+				{"Content-Type", "application/json"},
+				{"Access-Control-Allow-Origin", "https://malicious.example"},
+				{"Vary", "Accept-Encoding"},
 			},
-			"body_base64": base64.StdEncoding.EncodeToString([]byte(`{"ok":true}`)),
+			BodyBase64: base64.StdEncoding.EncodeToString([]byte(`{"ok":true}`)),
 		})
 		return nil
 	}
