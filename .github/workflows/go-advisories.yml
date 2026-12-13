@@ -1,0 +1,25 @@
+name: Go dependency advisories
+
+on:
+  workflow_call:
+  schedule:
+    - cron: '23 9 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  modules:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Check the Linux ARM64 gateway against the Go vulnerability database
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -o "$RUNNER_TEMP/gateway" ./cmd/server
+          go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 -mode=binary -scan=module "$RUNNER_TEMP/gateway"

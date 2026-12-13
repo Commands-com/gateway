@@ -4,7 +4,7 @@ A self-hosted Go relay for authenticated devices, encrypted chat, sharing and we
 
 ## Quick start
 
-Use Go 1.26.6 or newer. On an isolated development host, run the following from the checkout.
+Use Go 1.26.12 or newer. On an isolated development host, run the following from the checkout.
 
 ```bash
 export JWT_SIGNING_KEY="$(openssl rand -hex 32)"

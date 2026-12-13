@@ -33,7 +33,7 @@ Please keep contributions self-contained, reviewable, and honest about tradeoffs
 
 ## Development
 
-Use Go 1.26.6 or newer and Node 24.7+. Run demo mode only on an isolated development host.
+Use Go 1.26.12 or newer and Node 24.7+. Run demo mode only on an isolated development host.
 
 ```bash
 go test ./...
@@ -43,7 +43,7 @@ AUTH_MODE=demo JWT_SIGNING_KEY="$(openssl rand -hex 32)" go run ./cmd/server
 Useful checks:
 
 ```bash
-go test ./...
+go test -race -count=1 ./...
 go vet ./...
 go mod tidy -diff
 node internal/console/check-pq-crypto.mjs

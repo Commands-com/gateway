@@ -2,12 +2,11 @@
 
 ## Pre-release gates
 
-1. Run `go test -count=1 ./...` with separate disposable databases for `TEST_REDIS_URL` and `TEST_OAUTH_REDIS_URL`. Gateway tests flush their database. Check both memory and Redis cases.
-2. `go vet ./...` passes locally.
-3. `gofmt -w $(find . -name '*.go' -type f)` yields no diffs.
-4. `go mod tidy` yields no `go.mod`/`go.sum` diffs.
-5. Run `node internal/console/check-pq-crypto.mjs` and `node internal/console/check-pq-console.mjs` with Node 24.7+.
-6. CI workflow (`.github/workflows/ci.yml`) is green on the release commit.
+1. Run `go test -race -count=1 ./...` with separate disposable databases for `TEST_REDIS_URL` and `TEST_OAUTH_REDIS_URL`. Gateway tests flush their database. Check both memory and Redis cases.
+2. Run `go vet ./...` and confirm `go mod tidy -diff` reports no changes.
+3. Check that `gofmt -l` reports no unformatted Go files.
+4. Run `node internal/console/check-pq-crypto.mjs` and `node internal/console/check-pq-console.mjs` with Node 24.7+.
+5. Confirm the release commit passes [CI](../.github/workflows/ci.yml), including the [Go advisory check](../.github/workflows/go-advisories.yml). The advisory check compares the standard library and linked modules in the Linux ARM64 binary with published advisories on every CI run and weekly.
 
 ## Contract and compatibility checks
 
@@ -27,7 +26,11 @@
    - `GET /healthz`
    - `GET /readyz`
 3. Verify OAuth flow (`/oauth/authorize` -> `/oauth/token`).
-4. Check access with a basic authenticated token. Confirm missing and invalid tokens fail, owners control their devices and grantees can only manage their own sessions with an active grant. Verify the headless grant and route bootstrap are restricted to demo mode.
+4. Check authorization with a device owner, a grantee and an unrelated user.
+   - Expect `401` for missing or invalid tokens on protected HTTP routes and before agent or integration tunnel WebSocket upgrades.
+   - With a basic owner token lacking the `device` scope, update the device identity key, connect the agent and tunnel, acknowledge a valid handshake and create a share invitation. Confirm an unrelated user cannot control that device.
+   - Confirm the owner can manage all sessions on that device. The grantee can manage only sessions they requested while their grant is active. Revoke the grant and confirm the grantee loses access to those sessions.
+   - Confirm only demo mode accepts the `client_credentials` grant and automatically registers an unknown device during integration route creation.
 5. Verify reconnect behavior:
    - agent websocket replacement on same `device_id`.
    - tunnel websocket replacement on same `device_id`.

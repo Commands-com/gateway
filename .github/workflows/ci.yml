@@ -7,7 +7,13 @@ on:
       - master
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
+  advisories:
+    uses: ./.github/workflows/go-advisories.yml
+
   go:
     runs-on: ubuntu-latest
     services:
@@ -74,5 +80,5 @@ jobs:
       - name: Vet
         run: go vet ./...
 
-      - name: Test
-        run: go test ./...
+      - name: Test with Redis and the race detector
+        run: go test -race -count=1 ./...
